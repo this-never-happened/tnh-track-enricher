@@ -1,3 +1,4 @@
+import json
 # tnh-track-enricher/tests/test_enrich_tracks.py
 import pytest
 import sys
@@ -293,3 +294,116 @@ def test_process_waveform_only_cleans_up_on_failure(monkeypatch, tmp_path):
 
     # the caller records the ISRC as failed; the temp file must not leak
     assert not local.exists()
+
+
+# --- Dropbox team path-root (fixes the silent ISRC-rename failure) ---
+
+class _FakeResp:
+    def __init__(self, status, payload=None, text=""):
+        self.status_code, self._payload, self.text = status, payload or {}, text
+
+    def json(self):
+        return self._payload
+
+
+def _reset_ns(monkeypatch, et):
+    monkeypatch.setattr(et, "_root_namespace", None)
+    monkeypatch.setattr(et, "_root_namespace_looked_up", False)
+
+
+def test_path_root_discovered_and_sent(monkeypatch):
+    """The header MUST carry Dropbox-API-Path-Root — without it every files/* call
+    404s against the team namespace and no rename can ever happen."""
+    import enrich_tracks as et
+    _reset_ns(monkeypatch, et)
+    monkeypatch.setattr(et, "DROPBOX_MEMBER_ID", "dbmid:PETE")
+    monkeypatch.setattr(et, "DROPBOX_PATH_ROOT", "")
+
+    seen = {}
+
+    def fake_post(url, headers=None, timeout=None, **kw):
+        seen["url"], seen["headers"], seen["kw"] = url, headers, kw
+        return _FakeResp(200, {"root_info": {"root_namespace_id": "2628699171"}})
+
+    monkeypatch.setattr(et.requests, "post", fake_post)
+
+    h = et._dropbox_api_headers("tok")
+
+    assert h["Dropbox-API-Select-User"] == "dbmid:PETE"
+    assert json.loads(h["Dropbox-API-Path-Root"]) == {".tag": "root", "root": "2628699171"}
+    # the no-arg lookup must send NO body/Content-Type — a JSON null body 500s
+    assert "json" not in seen["kw"] and "data" not in seen["kw"]
+    assert "Content-Type" not in seen["headers"]
+
+
+def test_path_root_lookup_cached(monkeypatch):
+    import enrich_tracks as et
+    _reset_ns(monkeypatch, et)
+    monkeypatch.setattr(et, "DROPBOX_MEMBER_ID", "dbmid:PETE")
+    monkeypatch.setattr(et, "DROPBOX_PATH_ROOT", "")
+    calls = []
+
+    def fake_post(url, headers=None, timeout=None, **kw):
+        calls.append(url)
+        return _FakeResp(200, {"root_info": {"root_namespace_id": "2628699171"}})
+
+    monkeypatch.setattr(et.requests, "post", fake_post)
+
+    et._dropbox_api_headers("tok")
+    et._dropbox_api_headers("tok")
+    et._dropbox_api_headers("tok")
+    assert len(calls) == 1  # looked up once per process, not per API call
+
+
+def test_path_root_env_override_bare_id_is_wrapped(monkeypatch):
+    import enrich_tracks as et
+    _reset_ns(monkeypatch, et)
+    monkeypatch.setattr(et, "DROPBOX_MEMBER_ID", "dbmid:PETE")
+    monkeypatch.setattr(et, "DROPBOX_PATH_ROOT", "999")
+
+    def boom(*a, **k):
+        raise AssertionError("must not call the API when the env var is set")
+
+    monkeypatch.setattr(et.requests, "post", boom)
+
+    h = et._dropbox_api_headers("tok")
+    assert json.loads(h["Dropbox-API-Path-Root"]) == {".tag": "root", "root": "999"}
+
+
+def test_path_root_env_override_json_passthrough(monkeypatch):
+    import enrich_tracks as et
+    _reset_ns(monkeypatch, et)
+    monkeypatch.setattr(et, "DROPBOX_MEMBER_ID", "dbmid:PETE")
+    raw = '{".tag": "namespace_id", "namespace_id": "555"}'
+    monkeypatch.setattr(et, "DROPBOX_PATH_ROOT", raw)
+    monkeypatch.setattr(et.requests, "post", lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
+
+    assert et._dropbox_api_headers("tok")["Dropbox-API-Path-Root"] == raw
+
+
+def test_path_root_absent_when_lookup_fails(monkeypatch):
+    """A failed lookup must degrade to the old header set, not raise."""
+    import enrich_tracks as et
+    _reset_ns(monkeypatch, et)
+    monkeypatch.setattr(et, "DROPBOX_MEMBER_ID", "dbmid:PETE")
+    monkeypatch.setattr(et, "DROPBOX_PATH_ROOT", "")
+    monkeypatch.setattr(et.requests, "post",
+                        lambda *a, **k: _FakeResp(500, text="unexpected error occurred"))
+
+    h = et._dropbox_api_headers("tok")
+    assert "Dropbox-API-Path-Root" not in h
+    assert h["Dropbox-API-Select-User"] == "dbmid:PETE"
+
+
+def test_path_root_lookup_survives_exception(monkeypatch):
+    import enrich_tracks as et
+    _reset_ns(monkeypatch, et)
+    monkeypatch.setattr(et, "DROPBOX_MEMBER_ID", "dbmid:PETE")
+    monkeypatch.setattr(et, "DROPBOX_PATH_ROOT", "")
+
+    def boom(*a, **k):
+        raise ConnectionError("dns")
+
+    monkeypatch.setattr(et.requests, "post", boom)
+    h = et._dropbox_api_headers("tok")
+    assert "Dropbox-API-Path-Root" not in h

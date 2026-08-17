@@ -8,6 +8,7 @@ ISRC-prefixed filename after enrichment.
 pip install librosa soundfile requests
 """
 
+import json
 import logging
 import os
 import re
@@ -174,12 +175,67 @@ def _get_dropbox_access_token() -> str | None:
     return None
 
 
+_root_namespace: str | None = None
+_root_namespace_looked_up = False
+
+
+def _dropbox_root_namespace(access_token: str) -> str | None:
+    """Discover this member's root namespace ID for the Dropbox-API-Path-Root header.
+
+    TNH's Dropbox is a BUSINESS TEAM, so every files/* call is namespace-scoped.
+    With only Dropbox-API-Select-User set, the call resolves against no namespace:
+    get_metadata returns 409 path/not_found and search_v2 returns 0 matches — a
+    not-found that mimics a deleted file and silently blocked every ISRC rename.
+    Sending the member's root_namespace_id as the path root is what makes team
+    paths resolvable (verified against all five members: 409 bare, resolved with).
+
+    Looked up ONCE per process and cached; None on failure so the caller degrades
+    to the previous behaviour rather than raising.
+    """
+    global _root_namespace, _root_namespace_looked_up
+    if _root_namespace_looked_up:
+        return _root_namespace
+    _root_namespace_looked_up = True
+    if not DROPBOX_MEMBER_ID:
+        log.warning("DROPBOX_MEMBER_ID unset — cannot resolve a team path root")
+        return None
+    try:
+        # No-arg endpoint: send NO body and NO Content-Type. A JSON `null` body
+        # makes Dropbox answer a bare 500 that looks like an invalid member ID.
+        r = requests.post(
+            "https://api.dropboxapi.com/2/users/get_current_account",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Dropbox-API-Select-User": DROPBOX_MEMBER_ID,
+            },
+            timeout=30,
+        )
+        if r.status_code != 200:
+            log.warning("Dropbox root-namespace lookup failed (%d): %s", r.status_code, r.text[:200])
+            return None
+        _root_namespace = r.json().get("root_info", {}).get("root_namespace_id")
+        log.info("Dropbox root namespace resolved: %s", _root_namespace)
+    except Exception:
+        log.warning("Dropbox root-namespace lookup exception:\n%s", traceback.format_exc())
+    return _root_namespace
+
+
 def _dropbox_api_headers(access_token: str) -> dict:
     h = {"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"}
     if DROPBOX_MEMBER_ID:
         h["Dropbox-API-Select-User"] = DROPBOX_MEMBER_ID
-    if DROPBOX_PATH_ROOT:
-        h["Dropbox-API-Path-Root"] = DROPBOX_PATH_ROOT
+
+    # Explicit env override wins; a bare namespace ID is wrapped into the header's
+    # JSON shape so the var can be set to either form.
+    path_root = DROPBOX_PATH_ROOT
+    if path_root and path_root.isdigit():
+        path_root = json.dumps({".tag": "root", "root": path_root})
+    if not path_root:
+        ns = _dropbox_root_namespace(access_token)
+        if ns:
+            path_root = json.dumps({".tag": "root", "root": ns})
+    if path_root:
+        h["Dropbox-API-Path-Root"] = path_root
     return h
 
 

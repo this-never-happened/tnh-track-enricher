@@ -18,6 +18,7 @@ from urllib.parse import unquote
 
 import requests
 import librosa
+import numpy as np
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
@@ -43,6 +44,16 @@ NOTION_HEADERS = {
 SPOTIFY_CLIENT_ID     = os.environ.get("SPOTIFY_CLIENT_ID", "")
 SPOTIFY_CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "")
 
+# Supabase — the enricher writes tracks.waveform directly (Phase 58.2 D-05).
+# The KEY is a server-held secret: read from env, NEVER logged.
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+
+# Waveform-only pass: how many already-enriched tracks to backfill per poll cycle.
+# Bounded so the decode cost never starves the BPM pass — at the 300s interval,
+# 5/cycle clears ~60 tracks/hour, well ahead of new-release volume.
+WAVEFORM_PASS_LIMIT = int(os.environ.get("WAVEFORM_PASS_LIMIT", "5"))
+
 # ── Logging ───────────────────────────────────────────────────────────────────
 
 logging.basicConfig(
@@ -56,6 +67,11 @@ log = logging.getLogger(__name__)
 
 _failed_ids: set[str] = set()
 
+# ISRCs whose master failed to decode in the waveform-only pass. In-memory only
+# (clears on restart) — mirrors _failed_ids, so a bad master is retried after a
+# redeploy but not on every 5-minute cycle.
+_failed_waveform_isrcs: set[str] = set()
+
 _spotify_token: str = ""
 _spotify_token_expiry: float = 0.0
 
@@ -67,6 +83,27 @@ def format_duration(seconds: float) -> str:
     """Format seconds as M:SS (no leading zero on minutes)."""
     total = int(seconds)
     return f"{total // 60}:{total % 60:02d}"
+
+
+def compute_rms_envelope(y, sr, n_buckets: int = 1000) -> list[float]:
+    """Return an n_buckets-length RMS loudness envelope in [0, 1].
+
+    Block-averages librosa's per-frame RMS into exactly n_buckets, then
+    normalises against the track's OWN peak (per-track, NOT a global
+    loudness reference — Phase 58.2 D-02). Rounds to 3dp so the JSON
+    payload stays ~1-3 KB. Empty signal → all-zero envelope (no raise).
+    """
+    if y.ndim > 1:
+        y = librosa.to_mono(y)
+    rms = librosa.feature.rms(y=y)[0]           # default frame_length=2048, hop_length=512
+    if len(rms) == 0:
+        return [0.0] * n_buckets
+    buckets = np.array_split(rms, n_buckets)    # block-average to exactly n_buckets
+    env = np.array([b.mean() if len(b) else 0.0 for b in buckets])
+    peak = env.max()
+    if peak > 0:
+        env = env / peak                        # normalise per-track against its OWN peak
+    return [round(float(v), 3) for v in env]
 
 
 def _strip_isrc_hyphens(isrc: str) -> str:
@@ -587,6 +624,115 @@ def write_bpm_duration(page_id: str, bpm: int, duration: str) -> None:
         _notion_sleep_patch(f"https://api.notion.com/v1/pages/{page_id}", payload)
         log.info("Wrote to Notion: bpm=%d, duration=%s", bpm, duration)
 
+# ── Supabase waveform write (Phase 58.2) ───────────────────────────────────────
+
+_supabase = None
+_supabase_init = False
+
+
+def _get_supabase():
+    """Lazily build the Supabase client from env. Returns None (and warns once)
+    when creds are absent so the enricher's Notion BPM work still runs. The KEY
+    is never logged."""
+    global _supabase, _supabase_init
+    if _supabase_init:
+        return _supabase
+    _supabase_init = True
+    if not (SUPABASE_URL and SUPABASE_KEY):
+        log.warning("Supabase creds absent (SUPABASE_URL/SUPABASE_KEY) — waveform write disabled; BPM flow continues.")
+        _supabase = None
+        return None
+    try:
+        from supabase import create_client
+        _supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+    except Exception:
+        log.error("Supabase client init failed — waveform write disabled:\n%s", traceback.format_exc())
+        _supabase = None
+    return _supabase
+
+
+def waveform_already_computed(isrc: str) -> bool:
+    """Supabase-side idempotency: True when tracks.waveform for this ISRC is
+    already non-null (skip re-compute). Notion has no visibility into this
+    column, so the check MUST hit Supabase (Phase 58.2 Pitfall 4)."""
+    sb = _get_supabase()
+    if not sb or not isrc:
+        return False
+    try:
+        rows = sb.table("tracks").select("waveform").eq("isrc", isrc).limit(1).execute().data or []
+    except Exception:
+        log.warning("waveform_already_computed check failed for %s (treating as not-computed):\n%s", isrc, traceback.format_exc())
+        return False
+    return bool(rows and rows[0].get("waveform"))
+
+
+def write_waveform(isrc: str, env: list[float]) -> None:
+    """Write the RMS envelope to tracks.waveform, keyed by ISRC. Logs only the
+    ISRC + bucket count — never the array or the key (T-58.2-17)."""
+    sb = _get_supabase()
+    if not sb or not isrc:
+        return
+    if DRY_RUN:
+        log.info("[DRY RUN] Would write waveform (%d buckets) for %s", len(env), isrc)
+        return
+    sb.table("tracks").update({"waveform": env}).eq("isrc", isrc).execute()
+    log.info("Wrote waveform (%d buckets) for %s", len(env), isrc)
+
+
+def query_waveform_candidates(limit: int = WAVEFORM_PASS_LIMIT) -> list[dict]:
+    """Supabase worklist: tracks with a master + ISRC but a NULL waveform.
+
+    query_tracks() only returns tracks MISSING bpm/duration, so a track enriched
+    before Phase 58.2 — or by the no-ISRC pass, which never writes a waveform —
+    never re-enters that pass and would stay flat-barred in the portal player
+    forever. `waveform` lives only in Supabase, so this worklist CANNOT be
+    expressed as a Notion filter; it has to be queried here.
+
+    Over-fetches then drops known-failed ISRCs so one permanently-undecodable
+    master can't wedge the head of the queue every cycle.
+    """
+    sb = _get_supabase()
+    if not sb:
+        return []
+    rows = (
+        sb.table("tracks")
+        .select("isrc, title, artist, master_url")
+        .is_("waveform", "null")
+        .not_.is_("master_url", "null")
+        .not_.is_("isrc", "null")
+        .limit(max(limit * 4, limit))
+        .execute()
+        .data
+    ) or []
+    fresh = [r for r in rows if r.get("isrc") not in _failed_waveform_isrcs]
+    return fresh[:limit]
+
+
+def process_waveform_only(row: dict) -> None:
+    """Decode a master and write ONLY tracks.waveform.
+
+    No Notion write: these tracks already have bpm/duration, and no beat_track
+    either — the envelope needs the raw signal, not the tempo.
+    """
+    isrc = row["isrc"]
+    name = row.get("title") or isrc
+    log.info("── (waveform) %s | ISRC: %s", name, isrc)
+    local_path = None
+    try:
+        local_path = download_dropbox_file(row["master_url"])
+        t0 = time.monotonic()
+        y, sr = librosa.load(local_path, sr=None)
+        env = compute_rms_envelope(y, sr)
+        log.info("Envelope computed in %.1fs (%d buckets)", time.monotonic() - t0, len(env))
+        write_waveform(isrc, env)
+    finally:
+        if local_path:
+            try:
+                os.remove(local_path)
+            except OSError:
+                log.warning("Could not delete temp file: %s", local_path)
+
+
 # ── Dropbox download ──────────────────────────────────────────────────────────
 
 def download_dropbox_file(url: str) -> str:
@@ -604,14 +750,21 @@ def download_dropbox_file(url: str) -> str:
 
 # ── Audio analysis ────────────────────────────────────────────────────────────
 
-def analyse_audio(path: str) -> tuple[int, str]:
-    """Return (bpm, duration_str). Logs wall-clock time."""
+def analyse_audio(path: str, return_signal: bool = False):
+    """Return (bpm, duration_str). Logs wall-clock time.
+
+    When return_signal=True, also returns the decoded (y, sr) as
+    (bpm, duration, y, sr) so callers can reuse the SAME decode for the RMS
+    envelope (Phase 58.2 — decode once, no second librosa.load).
+    """
     t0 = time.monotonic()
     y, sr = librosa.load(path, sr=None)
     tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
     bpm = int(round(float(tempo) if not hasattr(tempo, "__len__") else float(tempo[0])))
     duration = format_duration(librosa.get_duration(path=path))
     log.info("Analysis done in %.1fs — BPM=%d, duration=%s", time.monotonic() - t0, bpm, duration)
+    if return_signal:
+        return bpm, duration, y, sr
     return bpm, duration
 
 
@@ -626,9 +779,21 @@ def process_track(track: dict) -> None:
 
     try:
         local_path = download_dropbox_file(track["master"])
-        bpm, duration = analyse_audio(local_path)
+        bpm, duration, y, sr = analyse_audio(local_path, return_signal=True)
         write_bpm_duration(track["page_id"], bpm, duration)
         log.info("Result — BPM=%d, duration=%s", bpm, duration)
+
+        # Waveform (Phase 58.2): reuse the decode above; write the RMS envelope to
+        # Supabase tracks.waveform, keyed by ISRC. Isolated so a Supabase outage or
+        # a waveform error never breaks the existing BPM/rename flow.
+        try:
+            if not waveform_already_computed(track["isrc"]):
+                env = compute_rms_envelope(y, sr)
+                write_waveform(track["isrc"], env)
+            else:
+                log.info("Waveform already present — skipping %s", track["isrc"])
+        except Exception:
+            log.warning("Waveform step failed for %s (continuing):\n%s", track["isrc"], traceback.format_exc())
 
         proposed = build_proposed_filename(
             track["isrc"], track["track"], track["version"], original_filename
@@ -758,6 +923,26 @@ def poll_cycle() -> None:
                     os.remove(local_path)
                 except OSError:
                     log.warning("Could not delete temp file: %s", local_path)
+
+    # Waveform-only pass: fill tracks.waveform for tracks the main pass will never
+    # revisit because they already have bpm+duration. Runs LAST and is bounded by
+    # WAVEFORM_PASS_LIMIT so its decode cost never delays the BPM work above.
+    try:
+        wf_rows = query_waveform_candidates()
+    except Exception:
+        log.warning("Waveform-candidate query failed:\n%s", traceback.format_exc())
+        wf_rows = []
+
+    if wf_rows:
+        log.info("Waveform-only tracks to fill: %d", len(wf_rows))
+
+    for row in wf_rows:
+        try:
+            process_waveform_only(row)
+        except Exception:
+            isrc = row.get("isrc")
+            log.error("Waveform-only error for %s:\n%s", isrc, traceback.format_exc())
+            _failed_waveform_isrcs.add(isrc)
 
 
 def main() -> None:

@@ -149,3 +149,147 @@ def test_dropbox_direct_url_converts_dl0_to_dl1():
     from enrich_tracks import dropbox_direct_url
     url = "https://www.dropbox.com/scl/fi/abc123/track.wav?rlkey=xyz&dl=0"
     assert dropbox_direct_url(url) == "https://www.dropbox.com/scl/fi/abc123/track.wav?rlkey=xyz&dl=1"
+
+# --- compute_rms_envelope (Phase 58.2) ---
+
+def test_compute_rms_envelope_shape_and_range():
+    import numpy as np
+    from enrich_tracks import compute_rms_envelope
+    sr = 22050
+    # >=24s so librosa's per-frame RMS yields >=1000 frames and np.array_split
+    # populates every one of the 1000 buckets (the locked block-average assumes
+    # len(rms) >= n_buckets — always true for real masters, which run minutes).
+    dur = 30.0
+    t = np.linspace(0, dur, int(sr * dur), endpoint=False)
+    half = len(t) // 2
+    quiet = 0.02 * np.sin(2 * np.pi * 220 * t[:half])
+    loud = 0.9 * np.sin(2 * np.pi * 220 * t[half:])
+    y = np.concatenate([quiet, loud]).astype(np.float32)
+
+    env = compute_rms_envelope(y, sr)
+
+    # exactly 1000 buckets, all in [0, 1]
+    assert len(env) == 1000
+    assert all(0.0 <= v <= 1.0 for v in env)
+    # per-track normalisation → the peak reaches 1.0
+    assert max(env) == 1.0
+    # loudness tracked: the loud (second) half clearly outweighs the quiet (first) half
+    first_half_mean = sum(env[:500]) / 500
+    second_half_mean = sum(env[500:]) / 500
+    assert second_half_mean > first_half_mean * 3
+
+
+def test_compute_rms_envelope_empty():
+    import numpy as np
+    from enrich_tracks import compute_rms_envelope
+    env = compute_rms_envelope(np.array([]), 22050)
+    assert env == [0.0] * 1000
+
+
+# --- query_waveform_candidates (waveform-only pass) ---
+
+class _FakeQuery:
+    """Minimal supabase-py chain recorder: .select().is_().not_.is_().limit().execute()"""
+    def __init__(self, rows, calls):
+        self._rows, self._calls = rows, calls
+        self.not_ = self
+
+    def select(self, cols):
+        self._calls.append(("select", cols)); return self
+
+    def is_(self, col, val):
+        self._calls.append(("is_", col, val)); return self
+
+    def limit(self, n):
+        self._calls.append(("limit", n)); return self
+
+    def execute(self):
+        return type("R", (), {"data": self._rows})()
+
+
+class _FakeSupabase:
+    def __init__(self, rows):
+        self.rows, self.calls = rows, []
+
+    def table(self, name):
+        self.calls.append(("table", name)); return _FakeQuery(self.rows, self.calls)
+
+
+def _rows(n, start=0):
+    return [{"isrc": f"GBEWA26{i:05d}", "title": f"t{i}", "artist": "a",
+             "master_url": "https://dropbox.com/x.wav?dl=0"} for i in range(start, start + n)]
+
+
+def test_query_waveform_candidates_filters_null_waveform_and_caps_limit(monkeypatch):
+    import enrich_tracks as et
+    fake = _FakeSupabase(_rows(20))
+    monkeypatch.setattr(et, "_get_supabase", lambda: fake)
+    monkeypatch.setattr(et, "_failed_waveform_isrcs", set())
+
+    out = et.query_waveform_candidates(limit=5)
+
+    # returns at most `limit`, even though the query over-fetches
+    assert len(out) == 5
+    # the worklist is null-waveform + non-null master + non-null isrc
+    assert ("is_", "waveform", "null") in fake.calls
+    assert ("is_", "master_url", "null") in fake.calls
+    assert ("is_", "isrc", "null") in fake.calls
+
+
+def test_query_waveform_candidates_skips_known_failures(monkeypatch):
+    import enrich_tracks as et
+    fake = _FakeSupabase(_rows(8))
+    monkeypatch.setattr(et, "_get_supabase", lambda: fake)
+    # first three ISRCs previously failed to decode — they must not re-enter the queue
+    monkeypatch.setattr(et, "_failed_waveform_isrcs", {"GBEWA2600000", "GBEWA2600001", "GBEWA2600002"})
+
+    out = et.query_waveform_candidates(limit=5)
+
+    assert [r["isrc"] for r in out] == ["GBEWA2600003", "GBEWA2600004", "GBEWA2600005",
+                                        "GBEWA2600006", "GBEWA2600007"]
+
+
+def test_query_waveform_candidates_no_supabase_returns_empty(monkeypatch):
+    import enrich_tracks as et
+    monkeypatch.setattr(et, "_get_supabase", lambda: None)
+    assert et.query_waveform_candidates(limit=5) == []
+
+
+def test_process_waveform_only_writes_envelope_and_cleans_up(monkeypatch, tmp_path):
+    import numpy as np
+    import enrich_tracks as et
+
+    local = tmp_path / "master.wav"
+    local.write_bytes(b"stub")
+    written = {}
+
+    monkeypatch.setattr(et, "download_dropbox_file", lambda url: str(local))
+    monkeypatch.setattr(et.librosa, "load", lambda p, sr=None: (np.ones(22050 * 30, dtype="float32"), 22050))
+    monkeypatch.setattr(et, "write_waveform", lambda isrc, env: written.update(isrc=isrc, env=env))
+
+    et.process_waveform_only({"isrc": "GBEWA2601885", "title": "To Love Someone",
+                              "master_url": "https://dropbox.com/x.wav?dl=0"})
+
+    assert written["isrc"] == "GBEWA2601885"
+    assert len(written["env"]) == 1000
+    # temp master is always removed, even on the happy path
+    assert not local.exists()
+
+
+def test_process_waveform_only_cleans_up_on_failure(monkeypatch, tmp_path):
+    import enrich_tracks as et
+
+    local = tmp_path / "master.wav"
+    local.write_bytes(b"stub")
+
+    monkeypatch.setattr(et, "download_dropbox_file", lambda url: str(local))
+    def _boom(p, sr=None):
+        raise RuntimeError("undecodable master")
+    monkeypatch.setattr(et.librosa, "load", _boom)
+
+    with pytest.raises(RuntimeError):
+        et.process_waveform_only({"isrc": "GBEWA2600881", "title": "x",
+                                  "master_url": "https://dropbox.com/x.wav?dl=0"})
+
+    # the caller records the ISRC as failed; the temp file must not leak
+    assert not local.exists()

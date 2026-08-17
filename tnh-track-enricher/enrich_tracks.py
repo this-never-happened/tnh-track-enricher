@@ -327,7 +327,13 @@ def rename_dropbox_file(share_url: str, new_filename: str) -> str | None:
         parent = current_path.rsplit("/", 1)[0]
         new_path = f"{parent}/{new_filename}"
 
-        if current_path == new_path:
+        # Case-INSENSITIVE: Dropbox paths are case-insensitive, and now that a path
+        # root is sent, get_shared_link_metadata resolves the path — but its
+        # SharedLinkMetadata type carries only path_lower, never path_display. So an
+        # already-correct file compares lowercase-vs-mixed-case here; an exact
+        # comparison would attempt a move onto itself and fail with
+        # to/conflict/file on every poll cycle, forever.
+        if current_path.lower() == new_path.lower():
             log.info("Dropbox file already has correct name: %s", new_filename)
             return new_path
 

@@ -407,3 +407,56 @@ def test_path_root_lookup_survives_exception(monkeypatch):
     monkeypatch.setattr(et.requests, "post", boom)
     h = et._dropbox_api_headers("tok")
     assert "Dropbox-API-Path-Root" not in h
+
+
+# --- rename_dropbox_file: case-insensitive already-correct short-circuit ---
+
+def _rename_env(monkeypatch, et, shared_link_payload, metadata_payload=None):
+    """Wire a fake Dropbox for rename_dropbox_file. Returns the list of calls made."""
+    calls = []
+    monkeypatch.setattr(et, "_get_dropbox_access_token", lambda: "tok")
+    monkeypatch.setattr(et, "DROPBOX_MEMBER_ID", "dbmid:PETE")
+    monkeypatch.setattr(et, "DROPBOX_PATH_ROOT", "2628699171")
+
+    def fake_post(url, headers=None, json=None, timeout=None, **kw):
+        calls.append((url.rsplit("/", 1)[-1], json))
+        if url.endswith("get_shared_link_metadata"):
+            return _FakeResp(200, shared_link_payload)
+        if url.endswith("files/get_metadata"):
+            return _FakeResp(200, metadata_payload or {})
+        if url.endswith("move_v2"):
+            return _FakeResp(409, text='{"error_summary":"to/conflict/file/"}')
+        return _FakeResp(200, {})
+
+    monkeypatch.setattr(et.requests, "post", fake_post)
+    return calls
+
+
+def test_rename_skips_move_when_only_case_differs(monkeypatch):
+    """path_lower vs the mixed-case target is the SAME file — must not attempt a move."""
+    import enrich_tracks as et
+    calls = _rename_env(monkeypatch, et, {
+        "name": "GBEWA2506930_Reality-Beckons.wav",
+        "path_lower": "/artists & releases/rinzen/masters/gbewa2506930_reality-beckons.wav",
+    })
+
+    out = et.rename_dropbox_file("https://dropbox.com/x?dl=0",
+                                 "GBEWA2506930_Reality-Beckons.wav")
+
+    assert out.endswith("/GBEWA2506930_Reality-Beckons.wav")
+    assert not any(ep == "move_v2" for ep, _ in calls), "must not move a file onto itself"
+
+
+def test_rename_still_moves_when_name_genuinely_differs(monkeypatch):
+    import enrich_tracks as et
+    calls = _rename_env(monkeypatch, et, {
+        "name": "circus act.wav",
+        "path_lower": "/artists & releases/le youth/masters/circus act.wav",
+    })
+
+    et.rename_dropbox_file("https://dropbox.com/x?dl=0", "GBEWA2601620_circus-act.wav")
+
+    moves = [j for ep, j in calls if ep == "move_v2"]
+    assert len(moves) == 1
+    assert moves[0]["to_path"].endswith("/GBEWA2601620_circus-act.wav")
+    assert moves[0]["from_path"] == "/artists & releases/le youth/masters/circus act.wav"

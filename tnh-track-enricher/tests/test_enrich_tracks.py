@@ -460,3 +460,60 @@ def test_rename_still_moves_when_name_genuinely_differs(monkeypatch):
     assert len(moves) == 1
     assert moves[0]["to_path"].endswith("/GBEWA2601620_circus-act.wav")
     assert moves[0]["from_path"] == "/artists & releases/le youth/masters/circus act.wav"
+
+
+# --- query_rename_candidates pagination + rename batching (deadlock fix) ---
+
+def test_query_rename_candidates_paginates_all_pages(monkeypatch):
+    """Must return the FULL enriched set — capping the scan is what deadlocked it."""
+    import enrich_tracks as et
+    pages = [{"id": f"p{i}"} for i in range(250)]
+    calls = []
+
+    def fake_post(url, payload):
+        calls.append(payload.get("start_cursor"))
+        i = len(calls) - 1
+        chunk = pages[i * 100:(i + 1) * 100]
+        more = (i + 1) * 100 < len(pages)
+        return {"results": chunk, "has_more": more, "next_cursor": f"c{i}"}
+
+    monkeypatch.setattr(et, "_notion_sleep_post", fake_post)
+
+    out = et.query_rename_candidates()
+    assert len(out) == 250
+    assert calls == [None, "c0", "c1"]
+
+
+def test_rename_pass_caps_renames_not_scan(monkeypatch):
+    """All mismatches are found; only RENAME_PASS_LIMIT are actioned per cycle."""
+    import enrich_tracks as et
+
+    # 120 tracks: 100 already correct, 20 mis-named
+    def page(i, correct):
+        fn = "GBEWA260%04d_Title.wav" % i if correct else "junk-name-%d.wav" % i
+        return {"id": f"p{i}", "_fn": fn, "_i": i}
+
+    pages = [page(i, True) for i in range(100)] + [page(i, False) for i in range(100, 120)]
+
+    monkeypatch.setattr(et, "query_rename_candidates", lambda: pages)
+    monkeypatch.setattr(et, "query_tracks", lambda: [])
+    monkeypatch.setattr(et, "query_no_isrc_candidates", lambda: [])
+    monkeypatch.setattr(et, "query_waveform_candidates", lambda: [])
+    monkeypatch.setattr(et, "RENAME_PASS_LIMIT", 5)
+    monkeypatch.setattr(et, "DRY_RUN", False)
+
+    monkeypatch.setattr(et, "extract_track_fields",
+                        lambda p: {"master": "https://d/x/" + p["_fn"], "isrc": "GBEWA260%04d" % p["_i"],
+                                   "track": "Title", "version": [], "page_id": p["id"]})
+    monkeypatch.setattr(et, "extract_dropbox_filename", lambda url: url.rsplit("/", 1)[-1])
+    monkeypatch.setattr(et, "build_proposed_filename",
+                        lambda isrc, t, v, fn: f"{isrc}_Title.wav")
+
+    renamed = []
+    monkeypatch.setattr(et, "rename_dropbox_file", lambda url, prop: renamed.append(prop))
+    monkeypatch.setattr(et, "create_dropbox_share_link", lambda p: None)
+
+    et.poll_cycle()
+
+    # exactly the cap was actioned, drawn from the mis-named 20 (not the correct 100)
+    assert len(renamed) == 5

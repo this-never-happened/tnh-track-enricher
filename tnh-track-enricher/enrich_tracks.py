@@ -55,6 +55,10 @@ SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 # 5/cycle clears ~60 tracks/hour, well ahead of new-release volume.
 WAVEFORM_PASS_LIMIT = int(os.environ.get("WAVEFORM_PASS_LIMIT", "5"))
 
+# Rename-only pass: how many mis-named masters to rename per cycle. The candidate
+# SCAN is complete (see query_rename_candidates); only the renames are capped.
+RENAME_PASS_LIMIT = int(os.environ.get("RENAME_PASS_LIMIT", "50"))
+
 # ── Logging ───────────────────────────────────────────────────────────────────
 
 logging.basicConfig(
@@ -564,11 +568,19 @@ def process_spotify_track(track: dict) -> None:
 
 
 def query_rename_candidates() -> list[dict]:
-    """Query 50 least-recently-edited enriched tracks for rename check per cycle.
+    """Return ALL fully-enriched tracks, for the caller to filter by filename.
 
-    Sorted ascending by last_edited_time so renamed tracks rotate to the bottom
-    and unprocessed tracks bubble up — cycling through the full database across
-    multiple poll cycles without timing out.
+    Previously this took only the 50 least-recently-edited and relied on renames
+    rotating them to the bottom. That deadlocks: a track whose name is ALREADY
+    correct is skipped without any write, so its last_edited_time never changes
+    and the same 50 come back every cycle forever. Once the head of the queue was
+    all-correct the pass stalled permanently and mis-named masters further down
+    could never surface — 271 of them, invisible.
+
+    "Filename doesn't match the ISRC" is computed from Notion values, so it can't
+    be expressed as a Notion filter; the full set has to come back and be filtered
+    here. The caller still caps the RENAMES per cycle (RENAME_PASS_LIMIT), so the
+    work stays bounded — it's the candidate scan that must be complete.
     """
     url = f"https://api.notion.com/v1/databases/{TRACKS_DB_ID}/query"
     payload: dict = {
@@ -581,10 +593,19 @@ def query_rename_candidates() -> list[dict]:
             ]
         },
         "sorts": [{"timestamp": "last_edited_time", "direction": "ascending"}],
-        "page_size": 50,
+        "page_size": 100,
     }
-    data = _notion_sleep_post(url, payload)
-    return data.get("results", [])
+    pages: list[dict] = []
+    cursor = None
+    while True:
+        if cursor:
+            payload["start_cursor"] = cursor
+        data = _notion_sleep_post(url, payload)
+        pages.extend(data.get("results", []))
+        if not data.get("has_more"):
+            break
+        cursor = data["next_cursor"]
+    return pages
 
 
 def query_no_isrc_candidates() -> list[dict]:
@@ -926,6 +947,9 @@ def poll_cycle() -> None:
         log.warning("Rename-candidate query failed:\n%s", traceback.format_exc())
         rename_pages = []
 
+    # Filter to genuine mismatches FIRST, then cap — capping the scan instead is
+    # what deadlocked this pass (see query_rename_candidates).
+    mismatched = []
     for page in rename_pages:
         if page["id"].replace("-", "") in _failed_ids:
             continue
@@ -935,8 +959,21 @@ def poll_cycle() -> None:
             proposed = build_proposed_filename(
                 track["isrc"], track["track"], track["version"], original_filename
             )
-            if original_filename == proposed:
+            if original_filename.lower() == proposed.lower():
                 continue
+            mismatched.append((page, track, original_filename, proposed))
+        except Exception:
+            log.error("Rename-only scan error for %s:\n%s", page["id"], traceback.format_exc())
+
+    batch = mismatched[:RENAME_PASS_LIMIT]
+    if mismatched:
+        log.info("Rename-only: %d of %d scanned tracks need renaming; doing %d this cycle",
+                 len(mismatched), len(rename_pages), len(batch))
+        if len(mismatched) > len(batch):
+            log.info("Rename-only: %d deferred to later cycles", len(mismatched) - len(batch))
+
+    for page, track, original_filename, proposed in batch:
+        try:
             log.info("Rename-only: %s -> %s", original_filename, proposed)
             if not DRY_RUN:
                 new_path = rename_dropbox_file(track["master"], proposed)

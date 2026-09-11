@@ -83,54 +83,59 @@ def notion_headers():
         "Content-Type": "application/json",
     }
 
+MAX_RETRIES = 6
+
+def notion_request(method, url, **kwargs):
+    """Every Notion call goes through here.
+
+    The watcher previously fired ~71 un-retried requests a minute and treated a
+    429 as a hard failure. That is what produced the duplicate records: a 429
+    partway through create->rename->comment aborted the record BEFORE its
+    audit comment was written, so the next poll saw no comment and created the
+    row all over again. Honour Retry-After and the storm cannot start.
+    """
+    for attempt in range(MAX_RETRIES):
+        r = requests.request(method, url, headers=notion_headers(), **kwargs)
+        if r.status_code == 429:
+            wait = float(r.headers.get("Retry-After", 2 ** attempt))
+            print(f"  ⏳ rate limited — backing off {wait:.0f}s "
+                  f"(attempt {attempt + 1}/{MAX_RETRIES})")
+            time.sleep(wait + 0.5)
+            continue
+        time.sleep(RATE_LIMIT)
+        return r
+    print(f"  ❌ still rate limited after {MAX_RETRIES} attempts: {method} {url}")
+    return r
+
 def notion_get_page(page_id):
-    r = requests.get(
-        f"https://api.notion.com/v1/pages/{page_id}",
-        headers=notion_headers()
-    )
+    r = notion_request("GET", f"https://api.notion.com/v1/pages/{page_id}")
     r.raise_for_status()
-    time.sleep(RATE_LIMIT)
     return r.json()
 
 def notion_create_page(parent_db_id, properties):
-    r = requests.post(
-        "https://api.notion.com/v1/pages",
-        headers=notion_headers(),
-        json={"parent": {"database_id": parent_db_id}, "properties": properties}
-    )
+    r = notion_request("POST", "https://api.notion.com/v1/pages",
+                       json={"parent": {"database_id": parent_db_id},
+                             "properties": properties})
+    if not r.ok:
+        print(f"  ❌ Notion API error {r.status_code}: {r.text}")
     r.raise_for_status()
-    time.sleep(RATE_LIMIT)
     return r.json()
 
 def notion_update_page(page_id, properties):
-    r = requests.patch(
-        f"https://api.notion.com/v1/pages/{page_id}",
-        headers=notion_headers(),
-        json={"properties": properties}
-    )
+    r = notion_request("PATCH", f"https://api.notion.com/v1/pages/{page_id}",
+                       json={"properties": properties})
     r.raise_for_status()
-    time.sleep(RATE_LIMIT)
     return r.json()
 
 def notion_post_comment(page_id, text):
-    r = requests.post(
-        "https://api.notion.com/v1/comments",
-        headers=notion_headers(),
-        json={
-            "parent": {"page_id": page_id},
-            "rich_text": [{"text": {"content": text}}]
-        }
-    )
+    r = notion_request("POST", "https://api.notion.com/v1/comments",
+                       json={"parent": {"page_id": page_id},
+                             "rich_text": [{"text": {"content": text}}]})
     r.raise_for_status()
-    time.sleep(RATE_LIMIT)
 
 def notion_get_comments(page_id):
-    r = requests.get(
-        f"https://api.notion.com/v1/comments?block_id={page_id}",
-        headers=notion_headers()
-    )
+    r = notion_request("GET", f"https://api.notion.com/v1/comments?block_id={page_id}")
     r.raise_for_status()
-    time.sleep(RATE_LIMIT)
     return r.json().get("results", [])
 
 class CommentCheckFailed(Exception):
@@ -148,6 +153,73 @@ def already_processed(page_id):
     except Exception as e:
         raise CommentCheckFailed(f"Could not check comments: {e}") from e
 
+ARCHIVE_STATUS = "archive"   # an existing option on the Drafting DB's `status`
+
+def _norm_draft_id(value):
+    """Normalise a draft id to its numeric core.
+
+    Historic rows store this three ways -- "TNH-DRAFT-87", a bare "87", and
+    (from an older code path) a Notion number. Comparing the raw strings
+    silently fails to match the bare-number rows, which would let them be
+    processed a second time. Compare on the digits only.
+    """
+    m = re.search(r"(\d+)\s*$", str(value or "").strip())
+    return m.group(1) if m else ""
+
+def _draft_id_of(props):
+    """Read the `draft id` written onto a downstream record (rich_text on both
+    DBs today; number on rows written by an older version)."""
+    prop = props.get("draft id", {})
+    items = prop.get("rich_text", [])
+    if items:
+        return _norm_draft_id(items[0].get("plain_text", ""))
+    if prop.get("number") is not None:
+        return _norm_draft_id(prop["number"])
+    return ""
+
+def load_processed_draft_ids():
+    """One bulk sweep of BOTH downstream DBs -> the set of draft ids already
+    turned into a record.
+
+    This replaces a per-record comment read (71 API calls every 60s, which is
+    what pushed the integration over Notion's rate limit) with two paginated
+    queries per cycle. It is also a stronger guard than the comment was: it
+    asks whether the downstream record actually EXISTS, rather than whether a
+    comment announcing it happened to get written.
+    """
+    ids = set()
+    for db in (MASTER_CONTRACTS_DB, SIDE_AGREEMENTS_DB):
+        cursor = None
+        while True:
+            body = {"page_size": 100}
+            if cursor:
+                body["start_cursor"] = cursor
+            r = notion_request("POST", f"https://api.notion.com/v1/databases/{db}/query",
+                               json=body)
+            if not r.ok:
+                print(f"  ⚠ could not sweep {db[:8]}: {r.status_code} — "
+                      f"falling back to the per-record comment check")
+                break
+            j = r.json()
+            for row in j.get("results", []):
+                did = _draft_id_of(row.get("properties", {}))
+                if did:
+                    ids.add(did)   # normalised: digits only
+            if not j.get("has_more"):
+                break
+            cursor = j.get("next_cursor")
+    return ids
+
+def archive_drafting_record(page_id):
+    """Move a processed record out of the polling window for good.
+
+    Without this the query set only ever grows: `status == fully executed` is
+    never written back, so every agreement ever executed was re-examined every
+    60 seconds forever. That unbounded re-scan is the root cause of the rate
+    limiting, and therefore of the duplicates.
+    """
+    notion_update_page(page_id, {"status": {"status": {"name": ARCHIVE_STATUS}}})
+
 def get_executed_records():
     """Query Drafting DB for fully executed records with an executed agreement URL."""
     url = f"https://api.notion.com/v1/databases/{CONTRACT_DRAFTING_DB}/query"
@@ -159,9 +231,8 @@ def get_executed_records():
             ]
         }
     }
-    r = requests.post(url, headers=notion_headers(), json=payload)
+    r = notion_request("POST", url, json=payload)
     r.raise_for_status()
-    time.sleep(RATE_LIMIT)
     return r.json().get("results", [])
 
 # ── DATA EXTRACTION ───────────────────────────────────────────────────────────
@@ -278,14 +349,8 @@ def build_master_name(master_id_num, main_artist_name, agreement_type, track_nam
     return base
 
 def build_side_name(side_id_num, royaltor, track_names, track_ids, agreement_type, master_id_str):
-    """TNH-SIDE-{id} - {royaltor} - {track_name} ({track_id}) - {agreement_type} - {master_id}"""
-    # Build track segment: "Track Name (TNH-TRACK-1), Track Name 2 (TNH-TRACK-2)"
-    track_parts = []
-    for name, tid in zip(track_names, track_ids):
-        # track_id here is the Notion page ID — we want the TNH-TRACK-### ID from the page
-        track_parts.append(f"{name} ({tid})")
-    track_segment = ", ".join(track_parts) if track_parts else "Unknown Track"
-
+    """TNH-SIDE-{id} - {royaltor} - {track_name} - {agreement_type} - {master_id}"""
+    track_segment = ", ".join(track_names) if track_names else "Unknown Track"
     return f"TNH-SIDE-{side_id_num} - {royaltor} - {track_segment} - {agreement_type} - {master_id_str}"
 
 # ── DRIVE RENAME ──────────────────────────────────────────────────────────────
@@ -310,7 +375,8 @@ def rename_drive_file(drive_service, file_url, new_name):
     try:
         drive_service.files().update(
             fileId=file_id,
-            body={"name": new_name}
+            body={"name": new_name},
+            supportsAllDrives=True,
         ).execute()
         print(f"  ✅ Drive file renamed to: {new_name}")
         return True
@@ -335,7 +401,7 @@ def get_track_info(track_page_id):
                 items = prop.get("title", [])
                 name = items[0]["plain_text"] if items else ""
                 break
-        # TNH-TRACK-### auto_increment_id
+        # TRACK-ID-### auto_increment_id (property is named "internal track id")
         track_id_str = get_unique_id_str(props, "track id") or get_unique_id_str(props, "id") or ""
         return name, track_id_str
     except Exception as e:
@@ -385,10 +451,12 @@ def create_master_contract(data, main_artist_name, track_names, drive_service):
         },
     }
 
-    # Add draft_id as a number for traceability
-    draft_num = data["draft_id"].split("-")[-1]
-    if draft_num.isdigit():
-        properties["draft id"] = {"number": int(draft_num)}
+    # draft id is rich_text on BOTH downstream DBs (verified against the live
+    # schema). An earlier version wrote it as {"number": ...} here, which the
+    # schema rejects — that is why it was removed. Restored in the correct
+    # shape: load_processed_draft_ids() needs it to recognise this record.
+    if data["draft_id"]:
+        properties["draft id"] = {"rich_text": [{"text": {"content": data["draft_id"]}}]}
 
     new_page = notion_create_page(MASTER_CONTRACTS_DB, properties)
     new_page_id = new_page["id"]
@@ -399,20 +467,24 @@ def create_master_contract(data, main_artist_name, track_names, drive_service):
     uid = new_props.get("master id", {}).get("unique_id", {})
     master_id_num = uid.get("number")
 
+    final_name = f"PENDING - {main_artist_name} - {agreement_type}"
     if master_id_num:
         final_name = build_master_name(master_id_num, main_artist_name, agreement_type, track_names)
-        # Update the title now we have the ID
-        notion_update_page(new_page_id, {
-            "master agreement": {
-                "title": [{"text": {"content": final_name}}]
-            }
-        })
-        print(f"  ✅ Master Contract created: {final_name}")
+        # BEST EFFORT from here on. The page already exists; if the title
+        # update fails we must NOT raise, or the caller never records that
+        # this record was processed and creates a second one next cycle.
+        try:
+            notion_update_page(new_page_id, {
+                "master agreement": {"title": [{"text": {"content": final_name}}]}
+            })
+            print(f"  ✅ Master Contract created: {final_name}")
+        except Exception as e:
+            print(f"  ⚠ Master Contract created but title update failed ({e}) — "
+                  f"row left as PENDING, NOT reprocessed")
     else:
-        final_name = f"PENDING - {main_artist_name} - {agreement_type}"
         print(f"  ⚠ Could not read back master_id — title left as PENDING")
 
-    # Rename Drive file
+    # Rename Drive file (already swallows its own errors)
     rename_drive_file(drive_service, data["executed_url"], final_name)
 
     return new_page_id, new_page_url, final_name
@@ -464,10 +536,9 @@ def create_side_agreement(data, track_names, track_id_strs, master_id_str, drive
             "relation": [{"id": mid} for mid in data["master_contract_ids"]]
         }
 
-    # Draft ID for traceability
-    draft_num = data["draft_id"].split("-")[-1]
-    if draft_num.isdigit():
-        properties["draft id"] = {"number": int(draft_num)}
+    # Draft ID for traceability — Side Agreements DB uses text, not number
+    if data["draft_id"]:
+        properties["draft id"] = {"rich_text": [{"text": {"content": data["draft_id"]}}]}
 
     new_page = notion_create_page(SIDE_AGREEMENTS_DB, properties)
     new_page_id = new_page["id"]
@@ -478,19 +549,26 @@ def create_side_agreement(data, track_names, track_id_strs, master_id_str, drive
     uid = new_props.get("side agreement id", {}).get("unique_id", {})
     side_id_num = uid.get("number")
 
+    final_name = f"PENDING - {royaltor} - {agreement_type}"
     if side_id_num:
         final_name = build_side_name(
             side_id_num, royaltor, track_names, track_id_strs,
             agreement_type, master_id_str
         )
-        notion_update_page(new_page_id, {
-            "agreement": {
-                "title": [{"text": {"content": final_name}}]
-            }
-        })
-        print(f"  ✅ Side Agreement created: {final_name}")
+        # BEST EFFORT — see the note in create_master_contract. A row titled
+        # "PENDING" in the Side Agreements DB (there is one, created
+        # 2026-09-11T20:10 for TNH-DRAFT-301) is exactly this failure: the
+        # page was created, this update was rate limited, and the record was
+        # then recreated on every subsequent poll.
+        try:
+            notion_update_page(new_page_id, {
+                "agreement": {"title": [{"text": {"content": final_name}}]}
+            })
+            print(f"  ✅ Side Agreement created: {final_name}")
+        except Exception as e:
+            print(f"  ⚠ Side Agreement created but title update failed ({e}) — "
+                  f"row left as PENDING, NOT reprocessed")
     else:
-        final_name = f"PENDING - {royaltor} - {agreement_type}"
         print(f"  ⚠ Could not read back side_agreement_id — title left as PENDING")
 
     # Rename Drive file
@@ -503,17 +581,38 @@ def create_side_agreement(data, track_names, track_id_strs, master_id_str, drive
 
 # ── MAIN PROCESSOR ────────────────────────────────────────────────────────────
 
-def process_record(record, drive_service):
+def process_record(record, drive_service, processed_ids=None):
     data = extract_record_data(record)
 
     print(f"\n→ {data['draft_id']} | {data['royaltor']} | {data['agreement_type']}")
     print(f"  Executed URL: {data['executed_url']}")
     print(f"  Splits — Master: {data['master_split']}% | Publishing: {data['publishing_split']}%")
 
-    # Duplicate guard — check for existing processed comment
+    # Guard 1 — the downstream record already exists. Costs ZERO API calls
+    # (the set was swept once for the whole cycle) and is authoritative: it
+    # asks whether the record exists, not whether a comment about it landed.
+    if processed_ids is not None and _norm_draft_id(data["draft_id"]) in processed_ids:
+        # Archive as well as skip. Skipping alone is safe but leaves the record
+        # in the poll window forever -- which is the condition that grew the
+        # queue to 71 and caused the rate limiting in the first place. One
+        # write here retires it permanently; this is also what backfills the
+        # existing backlog on the first cycle after deploy.
+        print(f"  ⏭ Already has a downstream record — archiving")
+        try:
+            archive_drafting_record(data["page_id"])
+        except Exception as e:
+            print(f"  ⚠ archive failed ({e}) — harmless, will retry next cycle")
+        return
+
+    # Guard 2 — fallback for rows created before `draft id` was written to the
+    # downstream DBs, which the sweep above cannot see.
     try:
         if already_processed(data["page_id"]):
-            print(f"  ⏭ Already processed — skipping")
+            print(f"  ⏭ Already processed (comment) — archiving so it leaves the queue")
+            try:
+                archive_drafting_record(data["page_id"])
+            except Exception as e:
+                print(f"  ⚠ archive failed: {e}")
             return
     except CommentCheckFailed as e:
         print(f"  ⚠ {e} — skipping to avoid duplicate")
@@ -553,13 +652,28 @@ def process_record(record, drive_service):
             data, track_names, track_id_strs, master_id_str, drive_service
         )
 
-    # Post audit comment on the Drafting record
+    # Remember it immediately, so a failure in either step below can never
+    # cause a second record within this run.
+    if processed_ids is not None and _norm_draft_id(data["draft_id"]):
+        processed_ids.add(_norm_draft_id(data["draft_id"]))
+
+    # Post audit comment on the Drafting record (now advisory, not the guard)
     comment_text = (
         f"✅ Processed on {datetime.now().strftime('%d %B %Y at %H:%M')} | "
         f"{final_name} | {new_page_url}"
     )
-    notion_post_comment(data["page_id"], comment_text)
-    print(f"  ✅ Audit comment posted to Drafting record")
+    try:
+        notion_post_comment(data["page_id"], comment_text)
+        print(f"  ✅ Audit comment posted to Drafting record")
+    except Exception as e:
+        print(f"  ⚠ audit comment failed ({e}) — record still marked processed")
+
+    # Archive so this record leaves the polling window permanently.
+    try:
+        archive_drafting_record(data["page_id"])
+        print(f"  ✅ Drafting record archived")
+    except Exception as e:
+        print(f"  ⚠ archive failed ({e}) — will be caught by the draft-id guard next cycle")
 
 # ── ENTRY POINT ───────────────────────────────────────────────────────────────
 
@@ -581,9 +695,12 @@ def main():
             records = get_executed_records()
             if records:
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] Found {len(records)} fully executed record(s)")
+                # One sweep per cycle, shared by every record below.
+                processed_ids = load_processed_draft_ids()
+                print(f"  {len(processed_ids)} draft id(s) already have a downstream record")
                 for record in records:
                     try:
-                        process_record(record, drive_service)
+                        process_record(record, drive_service, processed_ids)
                     except Exception as e:
                         page_id = record.get("id", "unknown")
                         print(f"  ❌ Error processing {page_id}: {e}")

@@ -54,6 +54,7 @@ SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 # Bounded so the decode cost never starves the BPM pass — at the 300s interval,
 # 5/cycle clears ~60 tracks/hour, well ahead of new-release volume.
 WAVEFORM_PASS_LIMIT = int(os.environ.get("WAVEFORM_PASS_LIMIT", "5"))
+KEY_PASS_LIMIT      = int(os.environ.get("KEY_PASS_LIMIT", "5"))
 
 # Rename-only pass: how many mis-named masters to rename per cycle. The candidate
 # SCAN is complete (see query_rename_candidates); only the renames are capped.
@@ -76,6 +77,10 @@ _failed_ids: set[str] = set()
 # (clears on restart) — mirrors _failed_ids, so a bad master is retried after a
 # redeploy but not on every 5-minute cycle.
 _failed_waveform_isrcs: set[str] = set()
+
+# notion_page_ids whose key was written this run — skip re-decoding while the
+# Notion->Supabase sync (which clears the key-null worklist) catches up. In-memory only.
+_key_done_ids: set[str] = set()
 
 _spotify_token: str = ""
 _spotify_token_expiry: float = 0.0
@@ -510,6 +515,43 @@ def format_key(key_int: int, mode_int: int) -> str:
     return f"{_KEY_NAMES[key_int]} {'major' if mode_int == 1 else 'minor'}"
 
 
+# Krumhansl-Schmuckler key-profile weights (Krumhansl & Kessler, 1982).
+_KS_MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
+_KS_MINOR = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
+
+
+def estimate_key(y, sr) -> str:
+    """Estimate musical key: mean chroma profile correlated against the 24 Krumhansl-
+    Schmuckler major/minor key profiles, best match wins. Returns 'A minor' / 'C major'
+    (same format as format_key) or '' if undecidable. ~70-80% accurate; relative
+    major/minor can flip - the manual-track editor's key field is the override. Reuses
+    the (y, sr) decode from analyse_audio (no second librosa.load)."""
+    import numpy as np
+    try:
+        y_mono = librosa.to_mono(y) if getattr(y, "ndim", 1) > 1 else y
+        chroma = librosa.feature.chroma_cqt(y=y_mono, sr=sr).mean(axis=1)
+    except Exception:
+        return ""
+    if chroma is None or not np.any(chroma):
+        return ""
+
+    def _corr(a, b):
+        a = np.asarray(a, dtype=float) - np.mean(a)
+        b = np.asarray(b, dtype=float) - np.mean(b)
+        denom = np.sqrt((a * a).sum()) * np.sqrt((b * b).sum())
+        return float((a * b).sum() / denom) if denom else 0.0
+
+    best_score, best_root, best_major = -2.0, 0, True
+    for root in range(12):
+        rotated = np.roll(chroma, -root)  # bring pitch-class `root` into the tonic slot
+        maj, minr = _corr(rotated, _KS_MAJOR), _corr(rotated, _KS_MINOR)
+        if maj > best_score:
+            best_score, best_root, best_major = maj, root, True
+        if minr > best_score:
+            best_score, best_root, best_major = minr, root, False
+    return f"{_KEY_NAMES[best_root]} {'major' if best_major else 'minor'}"
+
+
 def query_spotify_candidates() -> list[dict]:
     """Query tracks with ISRC set but key field empty."""
     url = f"https://api.notion.com/v1/databases/{TRACKS_DB_ID}/query"
@@ -686,26 +728,43 @@ def extract_track_fields(page: dict) -> dict:
 
 
 def write_master_url(page_id: str, url: str) -> None:
-    payload = {"properties": {"master": {"url": url}}}
+    """Writes tracks.master_url directly to Supabase (mirrors the tracks.waveform
+    write below, enrich_tracks.py ~804). Safe as of 88.4 R16 / CONTEXT D-05:
+    scripts/sync_tracks_artists.py's track_rows dict now OMITS master_url
+    (88.4 plan 01, sync-safe-by-omission — the same mechanism already
+    protecting `waveform`), so this direct write is no longer reverted by the
+    next 30-min sync. This used to PATCH the Notion `master` property (note:
+    NOT `master_url` — that was always the Notion property's real name); the
+    Notion push is gone, this now targets the portal column directly."""
+    sb = _get_supabase()
+    if not sb:
+        return
     if DRY_RUN:
-        log.info("[DRY RUN] Would update master URL for %s -> %s", page_id, url)
-    else:
-        _notion_sleep_patch(f"https://api.notion.com/v1/pages/{page_id}", payload)
-        log.info("Updated Notion master URL: %s", url)
+        log.info("[DRY RUN] Would update tracks.master_url for %s -> %s", page_id, url)
+        return
+    sb.table("tracks").update({"master_url": url}).eq("notion_page_id", page_id).execute()
+    log.info("Wrote tracks.master_url: %s -> %s", page_id, url)
 
 
-def write_bpm_duration(page_id: str, bpm: int, duration: str) -> None:
-    payload = {
-        "properties": {
-            "bpm":      {"number": bpm},
-            "duration": {"rich_text": [{"type": "text", "text": {"content": duration}}]},
-        }
-    }
+def write_bpm_duration(page_id: str, bpm: int, duration: str, key: str = "") -> None:
+    """Writes tracks.bpm and tracks.duration directly to Supabase (key too,
+    when the caller derived one). Safe as of 88.4 R16 / CONTEXT D-05: the
+    sync's track_rows dict now omits bpm/key/duration (88.4 plan 01), so this
+    direct write is no longer reverted every 30 minutes. Payload is built
+    conditionally, same as the Notion PATCH this replaces: `key` is only
+    included when derived, so a track with no detected key never has a good
+    key value overwritten with a null."""
+    payload = {"bpm": int(bpm), "duration": duration}
+    if key:
+        payload["key"] = key
+    sb = _get_supabase()
+    if not sb:
+        return
     if DRY_RUN:
-        log.info("[DRY RUN] Would PATCH %s → bpm=%d, duration=%s", page_id, bpm, duration)
-    else:
-        _notion_sleep_patch(f"https://api.notion.com/v1/pages/{page_id}", payload)
-        log.info("Wrote to Notion: bpm=%d, duration=%s", bpm, duration)
+        log.info("[DRY RUN] Would update tracks bpm=%d, duration=%s, key=%s for %s", bpm, duration, key or "(none)", page_id)
+        return
+    sb.table("tracks").update(payload).eq("notion_page_id", page_id).execute()
+    log.info("Wrote to tracks: bpm=%d, duration=%s, key=%s", bpm, duration, key or "(none)")
 
 # ── Supabase waveform write (Phase 58.2) ───────────────────────────────────────
 
@@ -816,6 +875,72 @@ def process_waveform_only(row: dict) -> None:
                 log.warning("Could not delete temp file: %s", local_path)
 
 
+# ── Key detection pass (musical key -> Notion; the sync carries it to tracks.key) ─
+
+def write_key(page_id: str, key: str) -> None:
+    """Writes tracks.key directly to Supabase. Safe as of 88.4 R16 / CONTEXT
+    D-05: scripts/sync_tracks_artists.py's track_rows dict now OMITS `key`
+    (88.4 plan 01, sync-safe-by-omission — the same mechanism that already
+    protects the enricher-owned `waveform` column), so this direct write is
+    no longer reverted by the next 30-min sync. This function used to PATCH
+    only the Notion `key` property, because a direct Supabase write would
+    have been reverted while `key` was still in the sync's track_rows dict —
+    that constraint is exactly what 88.4 plan 01 inverted."""
+    sb = _get_supabase()
+    if not sb:
+        return
+    if DRY_RUN:
+        log.info("[DRY RUN] Would update tracks.key for %s -> %s", page_id, key or "(none)")
+        return
+    sb.table("tracks").update({"key": key}).eq("notion_page_id", page_id).execute()
+    log.info("Wrote tracks.key: %s -> %s", page_id, key or "(none)")
+
+
+def query_key_candidates(limit: int = KEY_PASS_LIMIT) -> list[dict]:
+    """Supabase worklist: tracks with a master but NULL key. NOT ISRC-gated, so
+    pre-release / no-ISRC tracks with a master are covered (the Spotify path can't
+    reach them). `key` is the sync target in Supabase, so the worklist is queried
+    here. Over-fetches, then drops ids already written this run (the sync lag keeps
+    them key-null in Supabase for a cycle or two)."""
+    sb = _get_supabase()
+    if not sb:
+        return []
+    rows = (
+        sb.table("tracks")
+        .select("notion_page_id, isrc, title, master_url")
+        .is_("key", "null")
+        .not_.is_("master_url", "null")
+        .limit(max(limit * 4, limit))
+        .execute()
+        .data
+    ) or []
+    fresh = [r for r in rows if r.get("notion_page_id") not in _key_done_ids]
+    return fresh[:limit]
+
+
+def process_key_only(row: dict) -> None:
+    """Decode a master and write ONLY the Notion key property."""
+    pid = row.get("notion_page_id")
+    name = row.get("title") or row.get("isrc") or pid
+    log.info("-- (key) %s | ISRC: %s", name, row.get("isrc"))
+    local_path = None
+    try:
+        local_path = download_dropbox_file(row["master_url"])
+        t0 = time.monotonic()
+        y, sr = librosa.load(local_path, sr=None)
+        key = estimate_key(y, sr)
+        log.info("Key detected in %.1fs - %s", time.monotonic() - t0, key or "(none)")
+        if key:
+            write_key(pid, key)
+        _key_done_ids.add(pid)
+    finally:
+        if local_path:
+            try:
+                os.remove(local_path)
+            except OSError:
+                log.warning("Could not delete temp file: %s", local_path)
+
+
 # ── Dropbox download ──────────────────────────────────────────────────────────
 
 def download_dropbox_file(url: str) -> str:
@@ -863,8 +988,13 @@ def process_track(track: dict) -> None:
     try:
         local_path = download_dropbox_file(track["master"])
         bpm, duration, y, sr = analyse_audio(local_path, return_signal=True)
-        write_bpm_duration(track["page_id"], bpm, duration)
-        log.info("Result — BPM=%d, duration=%s", bpm, duration)
+        try:
+            key = estimate_key(y, sr)
+        except Exception:
+            key = ""
+            log.warning("Key estimation failed for %s (continuing):\n%s", track["isrc"], traceback.format_exc())
+        write_bpm_duration(track["page_id"], bpm, duration, key)
+        log.info("Result — BPM=%d, duration=%s, key=%s", bpm, duration, key or "(none)")
 
         # Waveform (Phase 58.2): reuse the decode above; write the RMS envelope to
         # Supabase tracks.waveform, keyed by ISRC. Isolated so a Supabase outage or
@@ -1042,6 +1172,26 @@ def poll_cycle() -> None:
             isrc = row.get("isrc")
             log.error("Waveform-only error for %s:\n%s", isrc, traceback.format_exc())
             _failed_waveform_isrcs.add(isrc)
+
+    # Key-detection pass: fill tracks.key for tracks with a master but no key yet.
+    # Writes to NOTION (sync carries it); NOT ISRC-gated so pre-release tracks count.
+    # Bounded by KEY_PASS_LIMIT; _key_done_ids avoids re-decoding during the sync lag.
+    try:
+        key_rows = query_key_candidates()
+    except Exception:
+        log.warning("Key-candidate query failed: %s", traceback.format_exc())
+        key_rows = []
+
+    if key_rows:
+        log.info("Key-detection tracks to fill: %d", len(key_rows))
+
+    for row in key_rows:
+        try:
+            process_key_only(row)
+        except Exception:
+            pid = row.get("notion_page_id")
+            log.error("Key-only error for %s: %s", pid, traceback.format_exc())
+            _key_done_ids.add(pid)
 
 
 def main() -> None:

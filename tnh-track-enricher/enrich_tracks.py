@@ -12,6 +12,8 @@ import json
 import logging
 import os
 import re
+import shutil
+import subprocess
 import time
 import traceback
 from datetime import date, datetime, timezone
@@ -55,6 +57,10 @@ SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 # 5/cycle clears ~60 tracks/hour, well ahead of new-release volume.
 WAVEFORM_PASS_LIMIT = int(os.environ.get("WAVEFORM_PASS_LIMIT", "5"))
 KEY_PASS_LIMIT      = int(os.environ.get("KEY_PASS_LIMIT", "5"))
+# Key detection only needs an excerpt: decoding a whole hour-long continuous mix
+# at native rate OOM-killed the worker (2026-09-30) and crash-looped it.
+KEY_EXCERPT_SECONDS = float(os.environ.get("KEY_EXCERPT_SECONDS", "240"))
+KEY_SAMPLE_RATE     = 22050
 
 # Rename-only pass: how many mis-named masters to rename per cycle. The candidate
 # SCAN is complete (see query_rename_candidates); only the renames are capped.
@@ -877,7 +883,7 @@ def process_waveform_only(row: dict) -> None:
 
 # ── Key detection pass (musical key -> Notion; the sync carries it to tracks.key) ─
 
-def write_key(page_id: str, key: str) -> None:
+def write_key(page_id: str, key: str | None) -> None:
     """Writes tracks.key directly to Supabase. Safe as of 88.4 R16 / CONTEXT
     D-05: scripts/sync_tracks_artists.py's track_rows dict now OMITS `key`
     (88.4 plan 01, sync-safe-by-omission — the same mechanism that already
@@ -890,10 +896,10 @@ def write_key(page_id: str, key: str) -> None:
     if not sb:
         return
     if DRY_RUN:
-        log.info("[DRY RUN] Would update tracks.key for %s -> %s", page_id, key or "(none)")
+        log.info("[DRY RUN] Would update tracks.key for %s -> %r", page_id, key)
         return
     sb.table("tracks").update({"key": key}).eq("notion_page_id", page_id).execute()
-    log.info("Wrote tracks.key: %s -> %s", page_id, key or "(none)")
+    log.info("Wrote tracks.key: %s -> %r", page_id, key)
 
 
 def query_key_candidates(limit: int = KEY_PASS_LIMIT) -> list[dict]:
@@ -918,21 +924,56 @@ def query_key_candidates(limit: int = KEY_PASS_LIMIT) -> list[dict]:
     return fresh[:limit]
 
 
+def load_key_excerpt(path: str):
+    """Decode at most KEY_EXCERPT_SECONDS of mono 22.05kHz audio, so memory is
+    bounded whatever the master's length. Containers libsndfile can't open
+    (.mp4/.m4v video masters, Atmos) go through ffmpeg; anything ffmpeg can't
+    decode either raises."""
+    try:
+        return librosa.load(path, sr=KEY_SAMPLE_RATE, mono=True, duration=KEY_EXCERPT_SECONDS)
+    except Exception:
+        if not shutil.which("ffmpeg"):
+            raise
+    wav_path = path + ".key-excerpt.wav"
+    try:
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", path,
+             "-t", str(KEY_EXCERPT_SECONDS), "-vn", "-ac", "1", "-ar", str(KEY_SAMPLE_RATE), wav_path],
+            check=True, capture_output=True, timeout=300,
+        )
+        return librosa.load(wav_path, sr=KEY_SAMPLE_RATE, mono=True)
+    finally:
+        try:
+            os.remove(wav_path)
+        except OSError:
+            pass
+
+
 def process_key_only(row: dict) -> None:
-    """Decode a master and write ONLY the Notion key property."""
+    """Decode an excerpt of a master and write ONLY tracks.key.
+
+    Claims the row first by writing key='' (not NULL, so it leaves the
+    worklist), so a master that kills the process can't be retried at the head
+    of the queue on every restart. A download failure is transient and
+    releases the claim; a decode failure keeps it ('' = tried, no key)."""
     pid = row.get("notion_page_id")
     name = row.get("title") or row.get("isrc") or pid
     log.info("-- (key) %s | ISRC: %s", name, row.get("isrc"))
+    _key_done_ids.add(pid)
+    write_key(pid, "")
     local_path = None
     try:
-        local_path = download_dropbox_file(row["master_url"])
+        try:
+            local_path = download_dropbox_file(row["master_url"])
+        except Exception:
+            write_key(pid, None)
+            raise
         t0 = time.monotonic()
-        y, sr = librosa.load(local_path, sr=None)
+        y, sr = load_key_excerpt(local_path)
         key = estimate_key(y, sr)
         log.info("Key detected in %.1fs - %s", time.monotonic() - t0, key or "(none)")
         if key:
             write_key(pid, key)
-        _key_done_ids.add(pid)
     finally:
         if local_path:
             try:

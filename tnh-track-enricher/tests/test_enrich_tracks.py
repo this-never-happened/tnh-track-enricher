@@ -517,3 +517,75 @@ def test_rename_pass_caps_renames_not_scan(monkeypatch):
 
     # exactly the cap was actioned, drawn from the mis-named 20 (not the correct 100)
     assert len(renamed) == 5
+
+
+# ── Key pass: bounded decode + persistent claim ───────────────────────────────
+
+import enrich_tracks as et
+
+def _key_row():
+    return {"notion_page_id": "pid-1", "isrc": "GBEWA2202026", "title": "Reminders (Continuous Mix)",
+            "master_url": "https://www.dropbox.com/scl/fi/x/GBEWA2202026_Reminders_Continuous-Mix.flac?dl=0"}
+
+
+def test_process_key_only_claims_before_decode_and_keeps_claim_on_decode_failure(monkeypatch, tmp_path):
+    writes = []
+    f = tmp_path / "m.mp4"; f.write_bytes(b"x")
+    monkeypatch.setattr(et, "_key_done_ids", set())
+    monkeypatch.setattr(et, "write_key", lambda pid, key: writes.append((pid, key)))
+    monkeypatch.setattr(et, "download_dropbox_file", lambda url: str(f))
+    def boom(path):
+        assert writes == [("pid-1", "")], "row must be claimed before decoding"
+        raise RuntimeError("Format not recognised")
+    monkeypatch.setattr(et, "load_key_excerpt", boom)
+    with pytest.raises(RuntimeError):
+        et.process_key_only(_key_row())
+    assert writes == [("pid-1", "")]  # claim kept: never retried
+    assert "pid-1" in et._key_done_ids
+    assert not f.exists()
+
+
+def test_process_key_only_releases_claim_when_download_fails(monkeypatch):
+    writes = []
+    monkeypatch.setattr(et, "_key_done_ids", set())
+    monkeypatch.setattr(et, "write_key", lambda pid, key: writes.append((pid, key)))
+    def fail(url):
+        raise et.requests.Timeout("slow")
+    monkeypatch.setattr(et, "download_dropbox_file", fail)
+    with pytest.raises(et.requests.Timeout):
+        et.process_key_only(_key_row())
+    assert writes == [("pid-1", ""), ("pid-1", None)]
+
+
+def test_process_key_only_writes_detected_key(monkeypatch, tmp_path):
+    writes = []
+    f = tmp_path / "m.flac"; f.write_bytes(b"x")
+    monkeypatch.setattr(et, "_key_done_ids", set())
+    monkeypatch.setattr(et, "write_key", lambda pid, key: writes.append((pid, key)))
+    monkeypatch.setattr(et, "download_dropbox_file", lambda url: str(f))
+    monkeypatch.setattr(et, "load_key_excerpt", lambda p: ("y", 22050))
+    monkeypatch.setattr(et, "estimate_key", lambda y, sr: "A minor")
+    et.process_key_only(_key_row())
+    assert writes == [("pid-1", ""), ("pid-1", "A minor")]
+
+
+def test_load_key_excerpt_caps_duration(monkeypatch, tmp_path):
+    import numpy as np, soundfile as sf
+    path = tmp_path / "long.wav"
+    sf.write(str(path), np.zeros(44100 * 12, dtype="float32"), 44100)
+    monkeypatch.setattr(et, "KEY_EXCERPT_SECONDS", 3.0)
+    y, sr = et.load_key_excerpt(str(path))
+    assert sr == et.KEY_SAMPLE_RATE
+    assert y.ndim == 1 and len(y) == 3 * et.KEY_SAMPLE_RATE
+
+
+def test_load_key_excerpt_falls_back_to_ffmpeg_for_video_containers(tmp_path):
+    import shutil, subprocess
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg not installed")
+    path = tmp_path / "live.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=5",
+                    "-c:a", "aac", str(path)], check=True)
+    y, sr = et.load_key_excerpt(str(path))
+    assert sr == et.KEY_SAMPLE_RATE and len(y) > 4 * sr
+    assert not (tmp_path / "live.mp4.key-excerpt.wav").exists()

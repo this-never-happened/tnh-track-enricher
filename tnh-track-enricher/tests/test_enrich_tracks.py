@@ -589,3 +589,61 @@ def test_load_key_excerpt_falls_back_to_ffmpeg_for_video_containers(tmp_path):
     y, sr = et.load_key_excerpt(str(path))
     assert sr == et.KEY_SAMPLE_RATE and len(y) > 4 * sr
     assert not (tmp_path / "live.mp4.key-excerpt.wav").exists()
+
+
+# ── oversize-master guard (2026-09-30 outage) ────────────────────────────────
+# The worker died mid-download of a ~1h continuous-mix FLAC and stayed CRASHED
+# for two days. /tmp on Railway is RAM-backed, so the download — not the decode
+# — is what kills the container, and the master pass shares the process, so
+# master_url/bpm/key froze for the WHOLE catalogue.
+
+class _FakeResp:
+    def __init__(self, chunks, length=None):
+        self._chunks = chunks
+        self.status_code = 200
+        self.headers = {} if length is None else {"Content-Length": str(length)}
+    def raise_for_status(self): pass
+    def iter_content(self, chunk_size=8192): return iter(self._chunks)
+    def close(self): pass
+
+
+def test_oversize_is_refused_on_the_declared_length(monkeypatch, tmp_path):
+    import enrich_tracks as E
+    monkeypatch.setattr(E, "MAX_AUDIO_BYTES", 1000)
+    monkeypatch.setattr(E.requests, "get",
+                        lambda *a, **k: _FakeResp([b"x" * 100], length=5000))
+    with pytest.raises(E.SourceTooLarge):
+        E.download_dropbox_file("https://www.dropbox.com/scl/fi/abc/Huge-Mix.flac?dl=0")
+
+
+def test_oversize_is_refused_midstream_when_no_length_header(monkeypatch):
+    """Dropbox does not always send Content-Length — stop on the way up too."""
+    import enrich_tracks as E
+    monkeypatch.setattr(E, "MAX_AUDIO_BYTES", 1000)
+    monkeypatch.setattr(E.requests, "get",
+                        lambda *a, **k: _FakeResp([b"x" * 400] * 10, length=None))
+    with pytest.raises(E.SourceTooLarge):
+        E.download_dropbox_file("https://www.dropbox.com/scl/fi/abc/No-Length.flac?dl=0")
+
+
+def test_a_normal_master_still_downloads(monkeypatch):
+    import enrich_tracks as E
+    monkeypatch.setattr(E, "MAX_AUDIO_BYTES", 10_000)
+    monkeypatch.setattr(E.requests, "get",
+                        lambda *a, **k: _FakeResp([b"x" * 100] * 3, length=300))
+    path = E.download_dropbox_file("https://www.dropbox.com/scl/fi/abc/Fine.wav?dl=0")
+    try:
+        assert os.path.getsize(path) == 300
+    finally:
+        os.remove(path)
+
+
+def test_sweep_removes_only_stale_tmp_audio(monkeypatch, tmp_path):
+    import enrich_tracks as E, glob
+    old_f = tmp_path / "old.flac"; old_f.write_bytes(b"x" * 10)
+    new_f = tmp_path / "new.flac"; new_f.write_bytes(b"x" * 10)
+    os.utime(old_f, (0, 0))                      # ancient
+    monkeypatch.setattr(glob, "glob", lambda pat: [str(old_f), str(new_f)])
+    E.sweep_stale_tmp(max_age_s=60)
+    assert not old_f.exists(), "a stale leftover should be swept"
+    assert new_f.exists(), "a file still in use must be left alone"

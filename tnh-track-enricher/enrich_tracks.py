@@ -60,6 +60,38 @@ KEY_PASS_LIMIT      = int(os.environ.get("KEY_PASS_LIMIT", "5"))
 # Key detection only needs an excerpt: decoding a whole hour-long continuous mix
 # at native rate OOM-killed the worker (2026-09-30) and crash-looped it.
 KEY_EXCERPT_SECONDS = float(os.environ.get("KEY_EXCERPT_SECONDS", "240"))
+# A continuous mix or a long Atmos master is gigabytes. /tmp on Railway is
+# RAM-backed, so downloading one to disk kills the container outright -- the
+# worker died mid-download of a 1h continuous-mix FLAC on 2026-09-30 and stayed
+# CRASHED for two days, freezing master_url/bpm/key for the WHOLE catalogue
+# because the master pass runs in the same process. Decode was never the problem
+# (load_key_excerpt already bounds it); the download is.
+# A DJ mix has no single musical key anyway, so skipping it loses nothing.
+MAX_AUDIO_BYTES = int(os.environ.get("MAX_AUDIO_BYTES", str(400 * 1024 * 1024)))
+
+
+class SourceTooLarge(Exception):
+    """A master too big to fetch safely on this container."""
+
+
+def sweep_stale_tmp(max_age_s: int = 6 * 3600) -> None:
+    """Remove leftover audio in /tmp. Every download cleans up in a `finally`,
+    but an OOM kill never runs one -- so a partial multi-GB file survives the
+    restart and the next attempt adds another. Swept once per cycle."""
+    import glob
+    now = time.time()
+    freed = 0
+    for pat in ("/tmp/*.wav", "/tmp/*.flac", "/tmp/*.aiff", "/tmp/*.aif",
+                "/tmp/*.mp3", "/tmp/*.m4a", "/tmp/*.mp4", "/tmp/*.m4v"):
+        for f in glob.glob(pat):
+            try:
+                if now - os.path.getmtime(f) > max_age_s:
+                    freed += os.path.getsize(f)
+                    os.remove(f)
+            except Exception:
+                pass
+    if freed:
+        log.info("swept %.0f MB of stale /tmp audio", freed / 1048576)
 KEY_SAMPLE_RATE     = 22050
 
 # Rename-only pass: how many mis-named masters to rename per cycle. The candidate
@@ -964,7 +996,13 @@ def process_key_only(row: dict) -> None:
     local_path = None
     try:
         try:
-            local_path = download_dropbox_file(row["master_url"])
+            try:
+                local_path = download_dropbox_file(row["master_url"])
+            except SourceTooLarge as e:
+                # keep the claim: '' already written above means tried-and-no-key,
+                # so an oversize master is not re-queued every cycle forever.
+                log.warning("(key) skipping oversize master: %s", e)
+                return
         except Exception:
             write_key(pid, None)
             raise
@@ -991,9 +1029,28 @@ def download_dropbox_file(url: str) -> str:
     log.info("Downloading %s ...", filename)
     r = requests.get(dropbox_direct_url(url), timeout=120, stream=True)
     r.raise_for_status()
-    with open(local_path, "wb") as f:
-        for chunk in r.iter_content(chunk_size=8192):
-            f.write(chunk)
+    declared = int(r.headers.get("Content-Length") or 0)
+    if declared and declared > MAX_AUDIO_BYTES:
+        r.close()
+        raise SourceTooLarge("%s is %.0f MB (limit %.0f MB)"
+                             % (filename, declared / 1048576, MAX_AUDIO_BYTES / 1048576))
+    written = 0
+    try:
+        with open(local_path, "wb") as f:
+            for chunk in r.iter_content(chunk_size=8192):
+                f.write(chunk)
+                written += len(chunk)
+                # Dropbox does not always send Content-Length, so stop on the way
+                # up too rather than trusting the header.
+                if written > MAX_AUDIO_BYTES:
+                    raise SourceTooLarge("%s exceeded %.0f MB mid-download"
+                                         % (filename, MAX_AUDIO_BYTES / 1048576))
+    except SourceTooLarge:
+        try:
+            os.remove(local_path)
+        except Exception:
+            pass
+        raise
     return local_path
 
 
@@ -1076,6 +1133,7 @@ def process_track(track: dict) -> None:
 # ── Poll cycle ────────────────────────────────────────────────────────────────
 
 def poll_cycle() -> None:
+    sweep_stale_tmp()
     log.info("=== Poll cycle: %s ===", datetime.now(timezone.utc).isoformat())
 
     try:

@@ -15,8 +15,8 @@ After creating the downstream record:
   - Posts a Notion comment on the Drafting record with the new record URL
 
 Naming conventions:
-  Master:  TNH-MASTER-{id} - {main_artist} - {agreement_type}
-  Side:    TNH-SIDE-{id} - {royaltor} - {track_name} ({track_id}) - {agreement_type} - TNH-MASTER-{master_id}
+  Master:  TNH-MASTER-{id} - {main_artist} - {Agreement Type} - {track1} / {track2} - TNHPROJECT-{n}
+  Side:    TNH-SIDE-{id} - {royaltor} - {tracks} - {Agreement Type} - TNH-MASTER-{master_id} - TNHPROJECT-{n}
 """
 
 import os
@@ -341,17 +341,25 @@ def extract_record_data(record):
 
 # ── NAMING ────────────────────────────────────────────────────────────────────
 
-def build_master_name(master_id_num, main_artist_name, agreement_type, track_names=None):
-    """TNH-MASTER-{id} - {main_artist} - {agreement_type} - {track1} / {track2}"""
-    base = f"TNH-MASTER-{master_id_num} - {main_artist_name} - {agreement_type}"
-    if track_names:
-        base += " - " + " / ".join(track_names)
-    return base
+def title_case_type(agreement_type):
+    """'remixer agreement (master split)' -> 'Remixer Agreement (Master Split)'. Leaves existing caps alone."""
+    return re.sub(r"(^|[\s(])([a-z])", lambda m: m.group(1) + m.group(2).upper(), agreement_type or "")
 
-def build_side_name(side_id_num, royaltor, track_names, track_ids, agreement_type, master_id_str):
-    """TNH-SIDE-{id} - {royaltor} - {track_name} - {agreement_type} - {master_id}"""
-    track_segment = ", ".join(track_names) if track_names else "Unknown Track"
-    return f"TNH-SIDE-{side_id_num} - {royaltor} - {track_segment} - {agreement_type} - {master_id_str}"
+def project_suffix(project_id_strs):
+    return " - " + ", ".join(project_id_strs) if project_id_strs else ""
+
+def build_master_name(master_id_num, main_artist_name, agreement_type, track_names=None, project_id_strs=None):
+    """TNH-MASTER-{id} - {main_artist} - {Agreement Type} - {track1} / {track2} - TNHPROJECT-{n}"""
+    base = f"TNH-MASTER-{master_id_num} - {main_artist_name} - {title_case_type(agreement_type)}"
+    if track_names:
+        base += " - " + " / ".join(dict.fromkeys(track_names))
+    return base + project_suffix(project_id_strs)
+
+def build_side_name(side_id_num, royaltor, track_names, track_ids, agreement_type, master_id_str, project_id_strs=None):
+    """TNH-SIDE-{id} - {royaltor} - {tracks} - {Agreement Type} - {master_id} - TNHPROJECT-{n}"""
+    track_segment = ", ".join(dict.fromkeys(track_names)) if track_names else "Unknown Track"
+    return (f"TNH-SIDE-{side_id_num} - {royaltor} - {track_segment} - {title_case_type(agreement_type)}"
+            f" - {master_id_str}" + project_suffix(project_id_strs))
 
 # ── DRIVE RENAME ──────────────────────────────────────────────────────────────
 
@@ -469,7 +477,8 @@ def create_master_contract(data, main_artist_name, track_names, drive_service):
 
     final_name = f"PENDING - {main_artist_name} - {agreement_type}"
     if master_id_num:
-        final_name = build_master_name(master_id_num, main_artist_name, agreement_type, track_names)
+        final_name = build_master_name(master_id_num, main_artist_name, agreement_type, track_names,
+                                       data.get("project_id_strs"))
         # BEST EFFORT from here on. The page already exists; if the title
         # update fails we must NOT raise, or the caller never records that
         # this record was processed and creates a second one next cycle.
@@ -553,7 +562,7 @@ def create_side_agreement(data, track_names, track_id_strs, master_id_str, drive
     if side_id_num:
         final_name = build_side_name(
             side_id_num, royaltor, track_names, track_id_strs,
-            agreement_type, master_id_str
+            agreement_type, master_id_str, data.get("project_id_strs")
         )
         # BEST EFFORT — see the note in create_master_contract. A row titled
         # "PENDING" in the Side Agreements DB (there is one, created
@@ -636,6 +645,17 @@ def process_record(record, drive_service, processed_ids=None):
         main_artist_name = get_page_title(data["artist_ids"][0])
     if not main_artist_name:
         main_artist_name = "[Artist TBC]"
+
+    # Resolve TNHPROJECT-n for each linked project (filename suffix)
+    data["project_id_strs"] = []
+    for pid in data["project_ids"]:
+        try:
+            id_str = get_unique_id_str(notion_get_page(pid).get("properties", {}), "project id")
+        except Exception as e:
+            print(f"  ⚠ Could not fetch project {pid}: {e}")
+            id_str = None
+        if id_str:
+            data["project_id_strs"].append(id_str)
 
     # Resolve master contract ID string (for side agreement naming)
     master_id_str = "TNH-MASTER-?"

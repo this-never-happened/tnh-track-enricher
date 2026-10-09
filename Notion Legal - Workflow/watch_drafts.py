@@ -217,6 +217,49 @@ def amount_to_words(amount, currency):
     except Exception:
         return str(amount), str(amount)
 
+_COMMITMENT_LABELS = {"single": "Single", "ep": "EP", "album": "Album"}
+_COMMITMENT_TBC    = "[Product commitment TBC - e.g. One (1) EP]"
+
+
+def commitment_type_label(kind):
+    """"ep" -> "EP", "album" -> "Album". Unknown values pass through verbatim."""
+    key = str(kind or "").strip().lower()
+    return _COMMITMENT_LABELS.get(key, str(kind or "").strip())
+
+
+def product_commitment_phrase(count, kind):
+    """KEY TERMS row C: what the artist commits to DELIVER, e.g. "One (1) EP".
+
+    A NEGOTIATED DEAL TERM, NOT A DERIVED FACT. It reads the drafting record,
+    never the linked product's `format`, because a licence can commit to an
+    album while the first product shipped is a single -- deriving it would make
+    the contract describe what exists instead of what was promised.
+
+    Returns ONE display-ready string rather than the words/digits PAIR used for
+    the advance. A missing commitment has to degrade to a single visible marker;
+    splitting it would strand "[TBC" and "TBC]" either side of the type and
+    leave legal reassembling the sentence by hand.
+
+    Blank is never defaulted to "One (1)". A silently wrong product commitment
+    is a wrong contractual obligation, so it follows the same rule as a zero
+    advance a few lines up: print a marker the reviewer cannot miss.
+    """
+    label = commitment_type_label(kind)
+    if not label or count in (None, 0):
+        return _COMMITMENT_TBC
+    try:
+        n = int(count)
+    except (TypeError, ValueError):
+        return _COMMITMENT_TBC
+    if n <= 0:
+        return _COMMITMENT_TBC
+    # "Two (2) Albums", not "Two (2) Album". A commitment of more than one is
+    # rare but it is a contractual obligation, so it has to read as English.
+    if n != 1 and not label.endswith("s"):
+        label += "s"
+    return f"{num2words(n, lang='en').title()} ({n}) {label}"
+
+
 def copy_template(drive_service, template_id, folder_id, filename):
     body   = {"name": filename, "parents": [folder_id]}
     result = drive_service.files().copy(fileId=template_id, body=body, fields="id, webViewLink").execute()
@@ -386,6 +429,8 @@ def extract_draft_data(record):
         "main_artist_ids":     relation_ids("main artist"),
         "track_ids":           relation_ids("track(s)"),
         "project_ids":         relation_ids("project"),
+        "product_commitment":       select_val("product commitment"),
+        "product_commitment_count": number_val("product commitment count"),
         "master_contract_ids": relation_ids("master contract"),
     }
 
@@ -405,7 +450,17 @@ def build_licence_replacements(data, agreement_date, track_list_doc, original_ar
         "{{royaltor_address}}":    data["contracting_address"] or "[Address TBC]",
         "{{advance_words}}":       advance_words,
         "{{advance_digits}}":      advance_digits,
-        "{{project_type}}":        project_name or "[Project TBC]",
+        "{{product_commitment}}":  product_commitment_phrase(
+            data.get("product_commitment_count"), data.get("product_commitment")),
+        # TRANSITION ONLY -- remove once the template Doc edit has landed.
+        # The licence template still carries {{project_type}} inside the
+        # malformed group `[1} {{project_type}}]`, which is being replaced by
+        # {{product_commitment}}. This used to be fed `project_name`, so KEY
+        # TERMS row C printed "[1} Kasbo - Labyrinth EP's]" -- the project's
+        # NAME in a slot that means EP/Album/Single. Point it at the type so
+        # the pre-edit output is wrong in formatting only, never in substance.
+        "{{project_type}}":        commitment_type_label(
+            data.get("product_commitment")) or "[Single / EP / Album TBC]",
         "{{track_names}}":         track_list_doc,
         "{{exclusivity}}":         exclusivity,
     }

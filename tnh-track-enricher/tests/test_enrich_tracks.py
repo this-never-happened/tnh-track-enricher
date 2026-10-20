@@ -647,3 +647,42 @@ def test_sweep_removes_only_stale_tmp_audio(monkeypatch, tmp_path):
     E.sweep_stale_tmp(max_age_s=60)
     assert not old_f.exists(), "a stale leftover should be swept"
     assert new_f.exists(), "a file still in use must be left alone"
+
+
+# ── no-ISRC pass: the exit condition ────────────────────────────────────────
+# That pass filters on NOTION's bpm/duration, but writes land in SUPABASE, so
+# Notion's stay empty forever and an ISRC-less track matched every cycle --
+# re-downloading and re-analysing a master already done. These pin the
+# condition that stops it, and that a master reaches the portal without an ISRC.
+
+def test_no_isrc_needs_everything_when_portal_row_is_empty():
+    from enrich_tracks import no_isrc_work_needed as nw
+    # the EMPTY case: no row, or the Supabase read failed. Must do the work,
+    # never skip -- skipping on an unknown state loses the master silently.
+    assert nw({}) == (True, True)
+    assert nw(None) == (True, True)
+
+
+def test_no_isrc_writes_master_without_reanalysing_audio():
+    from enrich_tracks import no_isrc_work_needed as nw
+    # the live case this was written for: BPM/duration already analysed by an
+    # earlier cycle, master never written because only the ISRC path wrote it
+    state = {"bpm": 126, "duration": "3:56", "master_url": None}
+    need_audio, need_master = nw(state)
+    assert need_audio is False, "must not re-download a master already analysed"
+    assert need_master is True, "the master link still has to reach the portal"
+
+
+def test_no_isrc_skips_a_track_the_portal_already_has():
+    from enrich_tracks import no_isrc_work_needed as nw
+    state = {"bpm": 126, "duration": "3:56", "master_url": "https://dropbox/x"}
+    assert nw(state) == (False, False)
+
+
+def test_no_isrc_reanalyses_when_only_one_audio_field_landed():
+    from enrich_tracks import no_isrc_work_needed as nw
+    # a half-written row is not done; bpm alone must not pass for analysed
+    assert nw(
+        {"bpm": 126, "duration": None, "master_url": "u"})[0] is True
+    assert nw(
+        {"bpm": None, "duration": "3:56", "master_url": "u"})[0] is True

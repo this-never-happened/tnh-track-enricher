@@ -743,6 +743,43 @@ def query_tracks() -> list[dict]:
     return pages
 
 
+def no_isrc_work_needed(state: dict) -> tuple[bool, bool]:
+    """(need_audio, need_master) for an ISRC-less track, given what the portal
+    already holds. Pure, because it is the EXIT CONDITION of a loop that
+    otherwise never terminates -- an empty dict (no Supabase row, or the read
+    failed) must mean "do the work", never "skip"."""
+    state = state or {}
+    need_audio = not (state.get("bpm") and state.get("duration"))
+    need_master = not state.get("master_url")
+    return need_audio, need_master
+
+
+def supabase_track_state(page_id: str) -> dict:
+    """What the portal ALREADY holds for a track, so the no-ISRC pass can stop.
+
+    That pass filters on NOTION's bpm/duration, but write_bpm_duration writes to
+    SUPABASE (sync-safe-by-omission, 88.4 D-05), so the Notion fields stay empty
+    forever and an ISRC-less track matches the filter on EVERY cycle -- it
+    re-downloaded and re-analysed a master that was already done, indefinitely.
+    Notion cannot answer "is this done"; only the portal can."""
+    sb = _get_supabase()
+    if not sb:
+        return {}
+    try:
+        rows = (
+            sb.table("tracks")
+            .select("bpm, duration, master_url")
+            .eq("notion_page_id", page_id)
+            .limit(1)
+            .execute()
+            .data
+        ) or []
+        return rows[0] if rows else {}
+    except Exception:
+        log.warning("Supabase state read failed for %s", page_id)
+        return {}
+
+
 def extract_track_fields(page: dict) -> dict:
     """Parse fields from a Notion track page."""
     props = page.get("properties", {})
@@ -1236,11 +1273,20 @@ def poll_cycle() -> None:
         try:
             track = extract_track_fields(page)
             name = track["track"] or track["page_id"]
+            need_audio, need_master = no_isrc_work_needed(supabase_track_state(track["page_id"]))
+            if not need_audio and not need_master:
+                continue
             log.info("── (no ISRC) %s", name)
-            local_path = download_dropbox_file(track["master"])
-            bpm, duration = analyse_audio(local_path)
-            write_bpm_duration(track["page_id"], bpm, duration)
-            log.info("Result — BPM=%d, duration=%s", bpm, duration)
+            # The master link needs no ISRC and no audio work -- withholding it
+            # until one is minted kept finished, approved masters out of the
+            # portal (and out of DJ promo) for no reason.
+            if need_master:
+                write_master_url(track["page_id"], track["master"])
+            if need_audio:
+                local_path = download_dropbox_file(track["master"])
+                bpm, duration = analyse_audio(local_path)
+                write_bpm_duration(track["page_id"], bpm, duration)
+                log.info("Result — BPM=%d, duration=%s", bpm, duration)
         except Exception:
             page_id = page["id"].replace("-", "")
             log.error("No-ISRC error for %s:\n%s", page_id, traceback.format_exc())

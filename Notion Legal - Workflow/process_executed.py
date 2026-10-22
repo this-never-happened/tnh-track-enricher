@@ -17,6 +17,7 @@ After creating the downstream record:
 Naming conventions:
   Master:  TNH-MASTER-{id} - {main_artist} - {Agreement Type} - {track1} / {track2} - TNHPROJECT-{n}
   Side:    TNH-SIDE-{id} - {royaltor} - {tracks} - {Agreement Type} - TNH-MASTER-{master_id} - TNHPROJECT-{n}
+  Variation: TNH-VARI-{n} - {main_artist} - Variation Letter - {tracks} - TNH-MASTER-{head} - TNHPROJECT-{n}
 """
 
 import os
@@ -50,6 +51,9 @@ SCOPES = [
 
 # Agreement types that go to Master Contracts
 MASTER_TYPES = {"licence", "exclusive license"}
+
+# Agreement types that go to Master Contracts as an amendment of the linked head (TNH-VARI-n)
+VARIATION_TYPES = {"variation letter"}
 
 # ── GOOGLE AUTH ───────────────────────────────────────────────────────────────
 
@@ -498,6 +502,61 @@ def create_master_contract(data, main_artist_name, track_names, drive_service):
 
     return new_page_id, new_page_url, final_name
 
+# ── BRANCH A2: VARIATION LETTER ───────────────────────────────────────────────
+
+def next_vari_number():
+    """Next TNH-VARI-n. Notion's auto-number is one prefix per database and Master
+    Contracts already counts TNH-MASTER, so the VARI series lives in the 'vari id'
+    text field and is assigned here (one worker, so max+1 is race-free)."""
+    nums, payload = [], {"page_size": 100, "filter": {"property": "vari id", "rich_text": {"is_not_empty": True}}}
+    while True:
+        r = notion_request("POST", f"https://api.notion.com/v1/databases/{MASTER_CONTRACTS_DB}/query", json=payload)
+        r.raise_for_status()
+        data = r.json()
+        for p in data.get("results", []):
+            m = re.search(r"TNH-VARI-(\d+)", get_prop_text(p["properties"], "vari id"))
+            if m:
+                nums.append(int(m.group(1)))
+        if not data.get("has_more"):
+            return max(nums, default=0) + 1
+        payload["start_cursor"] = data["next_cursor"]
+
+def build_variation_name(vari_num, main_artist_name, track_names, master_id_str, project_id_strs=None):
+    """TNH-VARI-{n} - {main_artist} - Variation Letter - {tracks} - TNH-MASTER-{parent} - TNHPROJECT-{n}"""
+    subject = " / ".join(dict.fromkeys(track_names)) if track_names else "Variation"
+    return (f"TNH-VARI-{vari_num} - {main_artist_name} - Variation Letter - {subject} - {master_id_str}"
+            + project_suffix(project_id_strs))
+
+def create_variation_letter(data, main_artist_name, track_names, master_id_str, drive_service):
+    """A variation letter is an amendment of a head agreement: it lives in Master
+    Contracts, related to that head, so the portal syncs it as one of the head's
+    amendments (parent_contract_id) and reads its terms against the head."""
+    print(f"  → Branch: Variation Letter")
+    if not data["master_contract_ids"]:
+        raise ValueError("variation letter has no master contract linked — link the head agreement in Notion")
+    vari_num = next_vari_number()
+    final_name = build_variation_name(vari_num, main_artist_name, track_names, master_id_str,
+                                      data.get("project_id_strs"))
+    properties = {
+        "master agreement": {"title": [{"text": {"content": final_name}}]},
+        "vari id": {"rich_text": [{"text": {"content": f"TNH-VARI-{vari_num}"}}]},
+        "agreement type": {"status": {"name": "variation letter"}},
+        "main artist": {"relation": [{"id": aid} for aid in data["main_artist_ids"]]},
+        "related master agreement": {"relation": [{"id": mid} for mid in data["master_contract_ids"]]},
+        "projects": {"relation": [{"id": pid} for pid in data["project_ids"]]},
+        "agreement (url)": {"url": data["executed_url"]},
+        "signature status": {"status": {"name": "fully executed"}},
+        "agreement status": {"status": {"name": "active"}},
+    }
+    if data["draft_id"]:
+        properties["draft id"] = {"rich_text": [{"text": {"content": data["draft_id"]}}]}
+    new_page = notion_create_page(MASTER_CONTRACTS_DB, properties)
+    new_page_id = new_page["id"]
+    new_page_url = new_page.get("url", f"https://notion.so/{new_page_id.replace('-', '')}")
+    print(f"  ✅ Variation letter created: {final_name}")
+    rename_drive_file(drive_service, data["executed_url"], final_name)
+    return new_page_id, new_page_url, final_name
+
 # ── BRANCH B: SIDE AGREEMENT ──────────────────────────────────────────────────
 
 def create_side_agreement(data, track_names, track_id_strs, master_id_str, drive_service):
@@ -666,6 +725,10 @@ def process_record(record, drive_service, processed_ids=None):
     if agreement_type_lower in MASTER_TYPES:
         new_page_id, new_page_url, final_name = create_master_contract(
             data, main_artist_name, track_names, drive_service
+        )
+    elif agreement_type_lower in VARIATION_TYPES:
+        new_page_id, new_page_url, final_name = create_variation_letter(
+            data, main_artist_name, track_names, master_id_str, drive_service
         )
     else:
         new_page_id, new_page_url, final_name = create_side_agreement(

@@ -90,6 +90,58 @@ def notion_headers():
         "Content-Type": "application/json",
     }
 
+# "⚠️ email failed" is the status we WANT for a send failure, but it is not
+# currently an option on the Notion "status" property, so writing it 400s.
+# Rather than depend on a schema change, fall back to an option that does
+# exist and record the real reason as a page comment. Add the dedicated
+# option in Notion and the fallback simply stops being used — no code change.
+EMAIL_FAILED_STATUS   = "⚠️ email failed"
+EMAIL_FAILED_FALLBACK = "⚠️ missing email"
+
+# Addresses arrive from Notion however a human typed them.
+EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+
+def comment_on_draft(page_id, text):
+    """Post a page comment. Used to record WHY a draft stopped, so a fallback
+    status can never quietly misrepresent the real failure."""
+    r = requests.post(
+        "https://api.notion.com/v1/comments",
+        headers=notion_headers(),
+        json={"parent": {"page_id": page_id}, "rich_text": [{"text": {"content": text[:1900]}}]},
+    )
+    if r.status_code >= 400:
+        print(f"  ✗ Notion rejected the comment: {r.status_code} {r.text[:200]}")
+        return False
+    return True
+
+def set_draft_status(page_id, status_name, fallback=None):
+    """Write a status back to Notion and fail LOUDLY if Notion rejects it.
+
+    A bare requests.patch() here hid a real outage: the code wrote the status
+    "⚠️ email failed", which is not an option on the Notion status property, so
+    every attempt 400'd unchecked and TNH-DRAFT-312 sat in "emailed for review"
+    indefinitely with nothing in the logs. Never fire-and-forget a Notion write.
+
+    Returns the status name that actually landed, or None if none did.
+    """
+    for name, is_fallback in ((status_name, False), (fallback, True)):
+        if not name:
+            continue
+        r = requests.patch(
+            f"https://api.notion.com/v1/pages/{page_id}",
+            headers=notion_headers(),
+            json={"properties": {"status": {"status": {"name": name}}}},
+        )
+        if r.status_code < 400:
+            if is_fallback:
+                print(f"  ⚠ Status → {name} (FALLBACK; '{status_name}' is not a Notion option)")
+            else:
+                print(f"  ✓ Status → {name}")
+            return name
+        print(f"  ✗ Notion REJECTED status → '{name}': {r.status_code} {r.text[:300]}")
+    print(f"  ✗ Status unchanged — this record will be retried on restart.")
+    return None
+
 def get_pending_drafts():
     url = f"https://api.notion.com/v1/databases/{CONTRACT_DRAFTING_DB}/query"
     payload = {"filter": {"or": [
@@ -224,7 +276,10 @@ _COMMITMENT_TBC    = "[Product commitment TBC - e.g. One (1) EP]"
 def commitment_type_label(kind):
     """"ep" -> "EP", "album" -> "Album". Unknown values pass through verbatim."""
     key = str(kind or "").strip().lower()
-    return _COMMITMENT_LABELS.get(key, str(kind or "").strip())
+    # Title-case any kind not in the map: the Notion select is limited to
+    # single/ep/album today, but a lower-case word in a signed licence
+    # would be sloppy if that option list ever grows.
+    return _COMMITMENT_LABELS.get(key, str(kind or "").strip().title())
 
 
 def product_commitment_phrase(count, kind):
@@ -452,15 +507,6 @@ def build_licence_replacements(data, agreement_date, track_list_doc, original_ar
         "{{advance_digits}}":      advance_digits,
         "{{product_commitment}}":  product_commitment_phrase(
             data.get("product_commitment_count"), data.get("product_commitment")),
-        # TRANSITION ONLY -- remove once the template Doc edit has landed.
-        # The licence template still carries {{project_type}} inside the
-        # malformed group `[1} {{project_type}}]`, which is being replaced by
-        # {{product_commitment}}. This used to be fed `project_name`, so KEY
-        # TERMS row C printed "[1} Kasbo - Labyrinth EP's]" -- the project's
-        # NAME in a slot that means EP/Album/Single. Point it at the type so
-        # the pre-edit output is wrong in formatting only, never in substance.
-        "{{project_type}}":        commitment_type_label(
-            data.get("product_commitment")) or "[Single / EP / Album TBC]",
         "{{track_names}}":         track_list_doc,
         "{{exclusivity}}":         exclusivity,
     }
@@ -647,24 +693,23 @@ def process_draft(record, drive_service, docs_service, gmail_service):
 
         to_email_raw = data["mgmt_email"] or data["artist_email"]
         if not to_email_raw:
-            print(f"  ✗ No email address found (mgmt or artist) — setting status to ⚠️ missing email")
-            requests.patch(
-                f"https://api.notion.com/v1/pages/{data['page_id']}",
-                headers=notion_headers(),
-                json={"properties": {"status": {"status": {"name": "⚠️ missing email"}}}}
-            )
+            print(f"  ✗ No email address found (mgmt or artist)")
+            set_draft_status(data["page_id"], "⚠️ missing email")
             return
 
-        # Validate: split on commas, keep only syntactically valid addresses
-        candidates = [e.strip() for e in to_email_raw.split(",")]
-        valid_emails = [e for e in candidates if "@" in e and "." in e.split("@", 1)[-1]]
+        # Split on commas, semicolons AND whitespace, then validate each one.
+        # "a@x.com b@y.com" (space, no comma) used to survive as a SINGLE
+        # candidate: it passed the loose "@"/"." test, went into the To header
+        # whole, and Gmail rejected the entire send with "Invalid To header".
+        candidates   = [e for e in re.split(r"[,;\s]+", to_email_raw.strip()) if e]
+        valid_emails = [e for e in candidates if EMAIL_RE.fullmatch(e)]
         if not valid_emails:
-            print(f"  ✗ No valid email address in '{to_email_raw}' — setting status to ⚠️ email failed")
-            requests.patch(
-                f"https://api.notion.com/v1/pages/{data['page_id']}",
-                headers=notion_headers(),
-                json={"properties": {"status": {"status": {"name": "⚠️ email failed"}}}}
-            )
+            print(f"  ✗ No valid email address in '{to_email_raw}'")
+            comment_on_draft(data["page_id"],
+                f"⚠️ Could not email this draft: no valid address in "
+                f"'{to_email_raw}'. Fix the artist's management/artist email, "
+                f"then set status back to 'emailed for review'.")
+            set_draft_status(data["page_id"], EMAIL_FAILED_STATUS, EMAIL_FAILED_FALLBACK)
             return
         if len(valid_emails) < len(candidates):
             print(f"  ⚠ Filtered malformed addresses from '{to_email_raw}' — using: {', '.join(valid_emails)}")
@@ -691,24 +736,19 @@ def process_draft(record, drive_service, docs_service, gmail_service):
             )
         except Exception as e:
             print(f"  ✗ Email send failed: {e}")
-            requests.patch(
-                f"https://api.notion.com/v1/pages/{data['page_id']}",
-                headers=notion_headers(),
-                json={"properties": {"status": {"status": {"name": "⚠️ email failed"}}}}
-            )
+            comment_on_draft(data["page_id"],
+                f"⚠️ Could not email this draft to {to_email}. Gmail said: {e} "
+                f"— fix the cause, then set status back to 'emailed for review'.")
+            set_draft_status(data["page_id"], EMAIL_FAILED_STATUS, EMAIL_FAILED_FALLBACK)
             return
 
-        # Log Notion comment
-        requests.post(
-            "https://api.notion.com/v1/comments",
-            headers=notion_headers(),
-            json={"parent": {"page_id": data["page_id"]}, "rich_text": [{"text": {"content":
-                f"📧 Email sent to {to_email} on {datetime.now().strftime('%d %B %Y')} — {data['draft_id']}"
-            }}]}
-        )
+        # Log Notion comment (checked, like every other Notion write here)
+        comment_on_draft(data["page_id"],
+            f"📧 Email sent to {to_email} on "
+            f"{datetime.now().strftime('%d %B %Y')} — {data['draft_id']}")
 
         # Write last updated date and flip status to "to review"
-        requests.patch(
+        r = requests.patch(
             f"https://api.notion.com/v1/pages/{data['page_id']}",
             headers=notion_headers(),
             json={"properties": {
@@ -716,7 +756,12 @@ def process_draft(record, drive_service, docs_service, gmail_service):
                 "last updated": {"date":   {"start": datetime.now().strftime("%Y-%m-%d")}},
             }}
         )
-        print(f"  ✓ Notion comment logged, status → to review")
+        if r.status_code >= 400:
+            print(f"  ✗ Notion REJECTED the post-send update: {r.status_code} {r.text[:300]}")
+            print(f"    The email WAS SENT but the record still reads 'emailed for review',")
+            print(f"    so a worker restart will SEND IT AGAIN. Fix the record by hand.")
+        else:
+            print(f"  ✓ Notion comment logged, status → to review")
         return
 
     # ── DOC CREATION (status = "create draft") ────────────────────────────────

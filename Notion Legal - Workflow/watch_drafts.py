@@ -875,6 +875,19 @@ def main():
                     # changes the key and the draft auto-retries on the next poll —
                     # no worker restart needed. Unchanged drafts stay deduped (no spam).
                     rid = f'{record["id"]}_{status}_{atype}_{linked}_{has_url}'
+
+                    # ...but that key is computed BEFORE processing, so it cannot
+                    # express "regenerate this one". Clearing "draft agreement" to
+                    # force a rebuild reproduces the EXACT key the first run had
+                    # (status 'create draft', no url), so the draft was deduped
+                    # forever and only a worker restart could rebuild it.
+                    # Doc creation is safe to repeat — it just writes a new Drive
+                    # file — so let any edit to the row re-trigger it by folding in
+                    # Notion's last_edited_time. Emailing is NOT safe to repeat, so
+                    # that path keeps the conservative key: a failed post-send write
+                    # must not turn into a resend loop.
+                    if status == "create draft":
+                        rid = f'{rid}_{record.get("last_edited_time", "")}'
                     if rid not in processed:
                         try:
                             process_draft(record, drive_service, docs_service, gmail_service)

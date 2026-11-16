@@ -1,9 +1,10 @@
 """
 enrich_tracks.py — Railway polling worker
-Polls Notion Tracks DB every 5 minutes. For tracks with ISRC set but
-BPM/duration missing, downloads from Dropbox, extracts audio features
-via librosa, writes back to Notion. Renames Dropbox file to proposed
-ISRC-prefixed filename after enrichment.
+Polls the portal's Supabase `tracks` every 5 minutes (126.1: no longer the
+Notion Tracks DB). For tracks with a master but BPM/duration missing,
+downloads from Dropbox, extracts audio features via librosa, writes back to
+Supabase. Renames the Dropbox file to the proposed ISRC-prefixed filename
+after enrichment.
 
 pip install librosa soundfile requests
 """
@@ -16,7 +17,7 @@ import shutil
 import subprocess
 import time
 import traceback
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from urllib.parse import unquote
 
 import requests
@@ -27,25 +28,13 @@ import numpy as np
 
 DRY_RUN = os.environ.get("DRY_RUN", "true").strip().lower() not in ("false", "0", "no")
 
-NOTION_TOKEN = os.environ.get("NOTION_TOKEN", "")
-TRACKS_DB_ID = "795482ebef3c4830ac7e3c037deaab68"
 POLL_INTERVAL = 300
-NOTION_SLEEP  = 0.35
 
 DROPBOX_APP_KEY      = os.environ.get("DROPBOX_APP_KEY", "")
 DROPBOX_APP_SECRET   = os.environ.get("DROPBOX_APP_SECRET", "")
 DROPBOX_REFRESH_TOKEN = os.environ.get("DROPBOX_REFRESH_TOKEN", "")
 DROPBOX_MEMBER_ID    = os.environ.get("DROPBOX_MEMBER_ID", "")
 DROPBOX_PATH_ROOT    = os.environ.get("DROPBOX_PATH_ROOT", "")
-
-NOTION_HEADERS = {
-    "Authorization": f"Bearer {NOTION_TOKEN}",
-    "Notion-Version": "2022-06-28",
-    "Content-Type": "application/json",
-}
-
-SPOTIFY_CLIENT_ID     = os.environ.get("SPOTIFY_CLIENT_ID", "")
-SPOTIFY_CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "")
 
 # Supabase — the enricher writes tracks.waveform directly (Phase 58.2 D-05).
 # The KEY is a server-held secret: read from env, NEVER logged.
@@ -98,6 +87,10 @@ KEY_SAMPLE_RATE     = 22050
 # SCAN is complete (see query_rename_candidates); only the renames are capped.
 RENAME_PASS_LIMIT = int(os.environ.get("RENAME_PASS_LIMIT", "50"))
 
+# No-ISRC pass: how many ISRC-less masters to analyse per cycle (20 was the
+# page size of the Notion query this replaced).
+NO_ISRC_PASS_LIMIT = int(os.environ.get("NO_ISRC_PASS_LIMIT", "20"))
+
 # ── Logging ───────────────────────────────────────────────────────────────────
 
 logging.basicConfig(
@@ -119,9 +112,6 @@ _failed_waveform_isrcs: set[str] = set()
 # notion_page_ids whose key was written this run — skip re-decoding while the
 # Notion->Supabase sync (which clears the key-null worklist) catches up. In-memory only.
 _key_done_ids: set[str] = set()
-
-_spotify_token: str = ""
-_spotify_token_expiry: float = 0.0
 
 _KEY_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
@@ -447,112 +437,6 @@ def create_dropbox_share_link(new_path: str) -> str | None:
     return None
 
 
-# ── Notion helpers ────────────────────────────────────────────────────────────
-
-def _notion_sleep_post(url: str, payload: dict) -> dict:
-    time.sleep(NOTION_SLEEP)
-    r = requests.post(url, headers=NOTION_HEADERS, json=payload, timeout=30)
-    r.raise_for_status()
-    return r.json()
-
-
-def _notion_sleep_get(url: str) -> dict:
-    time.sleep(NOTION_SLEEP)
-    r = requests.get(url, headers=NOTION_HEADERS, timeout=30)
-    r.raise_for_status()
-    return r.json()
-
-
-def _notion_sleep_patch(url: str, payload: dict) -> dict:
-    time.sleep(NOTION_SLEEP)
-    r = requests.patch(url, headers=NOTION_HEADERS, json=payload, timeout=30)
-    r.raise_for_status()
-    return r.json()
-
-
-def post_notion_comment(page_id: str, message: str) -> None:
-    """Post a comment to a Notion page. Never raises — logs on failure."""
-    try:
-        _notion_sleep_post(
-            "https://api.notion.com/v1/comments",
-            {
-                "parent": {"page_id": page_id},
-                "rich_text": [{"type": "text", "text": {"content": message}}],
-            },
-        )
-    except Exception:
-        log.warning("Failed to post Notion comment to %s:\n%s", page_id, traceback.format_exc())
-
-
-
-# ── Spotify helpers ───────────────────────────────────────────────────────────
-
-def get_spotify_token() -> str:
-    global _spotify_token, _spotify_token_expiry
-    if time.monotonic() < _spotify_token_expiry - 60:
-        return _spotify_token
-    r = requests.post(
-        "https://accounts.spotify.com/api/token",
-        data={
-            "grant_type": "client_credentials",
-            "client_id": SPOTIFY_CLIENT_ID,
-            "client_secret": SPOTIFY_CLIENT_SECRET,
-        },
-        timeout=15,
-    )
-    r.raise_for_status()
-    data = r.json()
-    _spotify_token = data["access_token"]
-    _spotify_token_expiry = time.monotonic() + data["expires_in"]
-    log.info("Spotify token refreshed (expires in %ds)", data["expires_in"])
-    return _spotify_token
-
-
-def _spotify_get(url: str, **kwargs) -> requests.Response:
-    """GET with automatic token injection and 429 backoff."""
-    for attempt in range(3):
-        r = requests.get(
-            url,
-            headers={"Authorization": f"Bearer {get_spotify_token()}"},
-            timeout=15,
-            **kwargs,
-        )
-        if r.status_code == 429:
-            retry_after = min(int(r.headers.get("Retry-After", 5)), 60)
-            log.warning("Spotify rate limited — sleeping %ds", retry_after)
-            time.sleep(retry_after)
-            continue
-        return r
-    r.raise_for_status()
-    return r
-
-
-def spotify_track_by_isrc(isrc: str) -> dict | None:
-    r = _spotify_get(
-        "https://api.spotify.com/v1/search",
-        params={"q": f"isrc:{isrc}", "type": "track", "limit": 1},
-    )
-    if r.status_code == 404:
-        return None
-    r.raise_for_status()
-    items = r.json().get("tracks", {}).get("items", [])
-    return items[0] if items else None
-
-
-def spotify_audio_features(track_id: str) -> dict | None:
-    r = _spotify_get(f"https://api.spotify.com/v1/audio-features/{track_id}")
-    if r.status_code in (403, 404):
-        return None
-    r.raise_for_status()
-    return r.json()
-
-
-def format_key(key_int: int, mode_int: int) -> str:
-    if key_int == -1:
-        return ""
-    return f"{_KEY_NAMES[key_int]} {'major' if mode_int == 1 else 'minor'}"
-
-
 # Krumhansl-Schmuckler key-profile weights (Krumhansl & Kessler, 1982).
 _KS_MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
 _KS_MINOR = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
@@ -590,61 +474,77 @@ def estimate_key(y, sr) -> str:
     return f"{_KEY_NAMES[best_root]} {'major' if best_major else 'minor'}"
 
 
-def query_spotify_candidates() -> list[dict]:
-    """Query tracks with ISRC set but key field empty."""
-    url = f"https://api.notion.com/v1/databases/{TRACKS_DB_ID}/query"
-    pages: list[dict] = []
-    cursor = None
+# ── Work queues (126.1 D-01: read the portal's tracks, never the Notion Tracks DB) ──
+#
+# The enricher's own writes (bpm / duration / key / master_url) land in Supabase
+# only, so a Notion-built queue was stale by construction: the rename pass
+# re-"renamed" masters already correctly named, every cycle, because it read
+# Notion's old `master`. All three queues now come from one paginated read of
+# tracks; the "is it empty" rules live in the pure predicates below, where NULL
+# and '' both mean empty (the key pass uses '' as a claim sentinel, and text
+# columns arrive as either).
+
+TRACK_COLUMNS = "notion_page_id,title,isrc,version,master_url,bpm,duration,key,active,status"
+TRACK_PAGE_SIZE = 1000   # PostgREST's default max rows per response
+
+
+def _blank(v) -> bool:
+    """None, '' and whitespace are empty. 0 is NOT (bpm is an int)."""
+    return v is None or (isinstance(v, str) and not v.strip())
+
+
+def is_live(row: dict) -> bool:
+    """The population the Notion queue had: not retired (active false) and not
+    an onboarding draft / submission (the portal's _is_live_record rule)."""
+    if row.get("active") is False:
+        return False
+    return (row.get("status") or "") not in ("draft", "submitted")
+
+
+def needs_enrichment(row: dict) -> bool:
+    return (not _blank(row.get("isrc")) and not _blank(row.get("master_url"))
+            and (row.get("bpm") is None or _blank(row.get("duration"))))
+
+
+def is_rename_candidate(row: dict) -> bool:
+    return (not _blank(row.get("isrc")) and not _blank(row.get("master_url"))
+            and not _blank(row.get("duration")) and row.get("bpm") is not None)
+
+
+def is_no_isrc_candidate(row: dict) -> bool:
+    return (_blank(row.get("isrc")) and not _blank(row.get("master_url"))
+            and (row.get("bpm") is None or _blank(row.get("duration"))))
+
+
+def fetch_track_rows(sb=None) -> list[dict]:
+    """Every live track with a master, in pages of TRACK_PAGE_SIZE.
+
+    A single .select() silently stops at 1,000 rows and the rename scan is
+    ~1,800 -- the tail would be invisible again (the very failure the
+    query_rename_candidates docstring describes). Loop until a short or empty
+    page. Server-side filtering is kept minimal on purpose; the predicates
+    above are what decide."""
+    if sb is None:
+        sb = _get_supabase()
+    if not sb:
+        return []
+    rows: list[dict] = []
+    start = 0
     while True:
-        payload: dict = {
-            "filter": {
-                "and": [
-                    {"property": "isrc", "rich_text": {"is_not_empty": True}},
-                    {"property": "key",  "rich_text": {"is_empty": True}},
-                ]
-            },
-            "page_size": 100,
-        }
-        if cursor:
-            payload["start_cursor"] = cursor
-        data = _notion_sleep_post(url, payload)
-        pages.extend(data.get("results", []))
-        if data.get("has_more"):
-            cursor = data["next_cursor"]
-        else:
+        page = (
+            sb.table("tracks")
+            .select(TRACK_COLUMNS)
+            .not_.is_("master_url", "null")
+            .order("notion_page_id")
+            .range(start, start + TRACK_PAGE_SIZE - 1)
+            .execute()
+            .data
+        ) or []
+        rows.extend(page)
+        if len(page) < TRACK_PAGE_SIZE:
             break
-    return pages
-
-
-def write_spotify_fields(page_id: str, bpm: int, key: str) -> None:
-    props: dict = {"bpm": {"number": bpm}}
-    if key:
-        props["key"] = {"rich_text": [{"type": "text", "text": {"content": key}}]}
-    if DRY_RUN:
-        log.info("[DRY RUN] Would PATCH %s → bpm=%d, key=%s", page_id, bpm, key or "(none)")
-    else:
-        _notion_sleep_patch(f"https://api.notion.com/v1/pages/{page_id}", {"properties": props})
-        log.info("Wrote Spotify fields: bpm=%d, key=%s", bpm, key or "(none)")
-
-
-def process_spotify_track(track: dict) -> None:
-    name = track["track"] or track["page_id"]
-    log.info("── Spotify: %s | ISRC: %s", name, track["isrc"])
-
-    spotify_track = spotify_track_by_isrc(track["isrc"])
-    if not spotify_track:
-        log.info("No Spotify match for ISRC %s — skipping", track["isrc"])
-        return
-
-    features = spotify_audio_features(spotify_track["id"])
-    if not features:
-        log.info("No audio features for Spotify ID %s — skipping", spotify_track["id"])
-        return
-
-    bpm = int(round(features["tempo"]))
-    key = format_key(features["key"], features["mode"])
-    log.info("Spotify result: bpm=%d, key=%s", bpm, key or "(no key detected)")
-    write_spotify_fields(track["page_id"], bpm, key)
+        start += TRACK_PAGE_SIZE
+    return [r for r in rows if is_live(r)]
 
 
 def query_rename_candidates() -> list[dict]:
@@ -652,153 +552,48 @@ def query_rename_candidates() -> list[dict]:
 
     Previously this took only the 50 least-recently-edited and relied on renames
     rotating them to the bottom. That deadlocks: a track whose name is ALREADY
-    correct is skipped without any write, so its last_edited_time never changes
-    and the same 50 come back every cycle forever. Once the head of the queue was
-    all-correct the pass stalled permanently and mis-named masters further down
-    could never surface — 271 of them, invisible.
+    correct is skipped without any write, so it never moves and the same 50 come
+    back every cycle forever. Once the head of the queue was all-correct the pass
+    stalled permanently and mis-named masters further down could never surface --
+    271 of them, invisible.
 
-    "Filename doesn't match the ISRC" is computed from Notion values, so it can't
-    be expressed as a Notion filter; the full set has to come back and be filtered
-    here. The caller still caps the RENAMES per cycle (RENAME_PASS_LIMIT), so the
-    work stays bounded — it's the candidate scan that must be complete.
+    "Filename doesn't match the ISRC" can't be expressed as a query filter, so
+    the full set has to come back and be filtered here. The caller still caps
+    the RENAMES per cycle (RENAME_PASS_LIMIT), so the work stays bounded -- it's
+    the candidate scan that must be complete (hence fetch_track_rows paginates).
     """
-    url = f"https://api.notion.com/v1/databases/{TRACKS_DB_ID}/query"
-    payload: dict = {
-        "filter": {
-            "and": [
-                {"property": "isrc",     "rich_text": {"is_not_empty": True}},
-                {"property": "master",   "url":       {"is_not_empty": True}},
-                {"property": "bpm",      "number":    {"is_not_empty": True}},
-                {"property": "duration", "rich_text": {"is_not_empty": True}},
-            ]
-        },
-        "sorts": [{"timestamp": "last_edited_time", "direction": "ascending"}],
-        "page_size": 100,
-    }
-    pages: list[dict] = []
-    cursor = None
-    while True:
-        if cursor:
-            payload["start_cursor"] = cursor
-        data = _notion_sleep_post(url, payload)
-        pages.extend(data.get("results", []))
-        if not data.get("has_more"):
-            break
-        cursor = data["next_cursor"]
-    return pages
+    return [r for r in fetch_track_rows() if is_rename_candidate(r)]
 
 
 def query_no_isrc_candidates() -> list[dict]:
-    """Query tracks that have a Dropbox master but no ISRC and need BPM/duration."""
-    url = f"https://api.notion.com/v1/databases/{TRACKS_DB_ID}/query"
-    payload = {
-        "filter": {
-            "and": [
-                {"property": "master", "url":       {"is_not_empty": True}},
-                {"property": "isrc",   "rich_text": {"is_empty": True}},
-                {"or": [
-                    {"property": "bpm",      "number":    {"is_empty": True}},
-                    {"property": "duration", "rich_text": {"is_empty": True}},
-                ]},
-            ]
-        },
-        "sorts": [{"timestamp": "last_edited_time", "direction": "ascending"}],
-        "page_size": 20,
-    }
-    data = _notion_sleep_post(url, payload)
-    return data.get("results", [])
+    """Tracks with a master but no ISRC that still need BPM/duration. The
+    portal is where those writes land, so this answers "is it done" itself.
+    Known failures are dropped BEFORE the cap so one bad master can't hold a
+    slot every cycle."""
+    rows = [r for r in fetch_track_rows() if is_no_isrc_candidate(r)
+            and (r.get("notion_page_id") or "").replace("-", "") not in _failed_ids]
+    return rows[:NO_ISRC_PASS_LIMIT]
 
 
 def query_tracks() -> list[dict]:
-    """Query Notion for tracks needing enrichment. Server-side filter + paginated."""
-    url = f"https://api.notion.com/v1/databases/{TRACKS_DB_ID}/query"
-    pages: list[dict] = []
-    cursor = None
-
-    while True:
-        payload: dict = {
-            "filter": {
-                "and": [
-                    {"property": "isrc",   "rich_text": {"is_not_empty": True}},
-                    {"property": "master", "url":       {"is_not_empty": True}},
-                    {"or": [
-                        {"property": "bpm",      "number":    {"is_empty": True}},
-                        {"property": "duration", "rich_text": {"is_empty": True}},
-                    ]},
-                ]
-            },
-            "page_size": 100,
-        }
-        if cursor:
-            payload["start_cursor"] = cursor
-
-        data = _notion_sleep_post(url, payload)
-        pages.extend(data.get("results", []))
-
-        if data.get("has_more"):
-            cursor = data["next_cursor"]
-        else:
-            break
-
-    return pages
+    """Tracks needing enrichment: ISRC + master, missing bpm or duration."""
+    return [r for r in fetch_track_rows() if needs_enrichment(r)]
 
 
-def no_isrc_work_needed(state: dict) -> tuple[bool, bool]:
-    """(need_audio, need_master) for an ISRC-less track, given what the portal
-    already holds. Pure, because it is the EXIT CONDITION of a loop that
-    otherwise never terminates -- an empty dict (no Supabase row, or the read
-    failed) must mean "do the work", never "skip"."""
-    state = state or {}
-    need_audio = not (state.get("bpm") and state.get("duration"))
-    need_master = not state.get("master_url")
-    return need_audio, need_master
-
-
-def supabase_track_state(page_id: str) -> dict:
-    """What the portal ALREADY holds for a track, so the no-ISRC pass can stop.
-
-    That pass filters on NOTION's bpm/duration, but write_bpm_duration writes to
-    SUPABASE (sync-safe-by-omission, 88.4 D-05), so the Notion fields stay empty
-    forever and an ISRC-less track matches the filter on EVERY cycle -- it
-    re-downloaded and re-analysed a master that was already done, indefinitely.
-    Notion cannot answer "is this done"; only the portal can."""
-    sb = _get_supabase()
-    if not sb:
-        return {}
-    try:
-        rows = (
-            sb.table("tracks")
-            .select("bpm, duration, master_url")
-            .eq("notion_page_id", page_id)
-            .limit(1)
-            .execute()
-            .data
-        ) or []
-        return rows[0] if rows else {}
-    except Exception:
-        log.warning("Supabase state read failed for %s", page_id)
-        return {}
-
-
-def extract_track_fields(page: dict) -> dict:
-    """Parse fields from a Notion track page."""
-    props = page.get("properties", {})
-
-    def rich_text(key: str) -> str:
-        return "".join(t.get("plain_text", "") for t in props.get(key, {}).get("rich_text", [])).strip()
-
-    def title(key: str) -> str:
-        return "".join(t.get("plain_text", "") for t in props.get(key, {}).get("title", [])).strip()
-
+def extract_track_fields(row: dict) -> dict:
+    """A tracks row in the shape process_track has always taken. `version` is
+    text (multi values joined with ", "); build_proposed_filename uses
+    version[0], so split it back into a list."""
+    version = row.get("version") or ""
     return {
-        "page_id":     page["id"],
-        "track":       title("track") or rich_text("track"),
-        "isrc":        rich_text("isrc"),
-        "bpm":         props.get("bpm", {}).get("number"),
-        "duration":    rich_text("duration"),
-        "key":         rich_text("key"),
-        "master":      (props.get("master", {}).get("url") or "").strip(),
-        "version":     [o["name"] for o in props.get("version", {}).get("multi_select", [])],
+        "page_id":  row.get("notion_page_id"),
+        "track":    (row.get("title") or "").strip(),
+        "isrc":     (row.get("isrc") or "").strip(),
+        "bpm":      row.get("bpm"),
+        "duration": (row.get("duration") or "").strip(),
+        "key":      (row.get("key") or "").strip(),
+        "master":   (row.get("master_url") or "").strip(),
+        "version":  [v.strip() for v in version.split(",") if v.strip()],
     }
 
 
@@ -849,14 +644,14 @@ _supabase_init = False
 
 def _get_supabase():
     """Lazily build the Supabase client from env. Returns None (and warns once)
-    when creds are absent so the enricher's Notion BPM work still runs. The KEY
+    when creds are absent (every pass then finds an empty queue). The KEY
     is never logged."""
     global _supabase, _supabase_init
     if _supabase_init:
         return _supabase
     _supabase_init = True
     if not (SUPABASE_URL and SUPABASE_KEY):
-        log.warning("Supabase creds absent (SUPABASE_URL/SUPABASE_KEY) — waveform write disabled; BPM flow continues.")
+        log.warning("Supabase creds absent (SUPABASE_URL/SUPABASE_KEY) — every work queue is empty until they are set.")
         _supabase = None
         return None
     try:
@@ -1174,71 +969,62 @@ def poll_cycle() -> None:
     log.info("=== Poll cycle: %s ===", datetime.now(timezone.utc).isoformat())
 
     try:
-        pages = query_tracks()
+        rows = query_tracks()
     except Exception:
-        log.error("Notion query failed:\n%s", traceback.format_exc())
+        log.error("Track queue query failed:\n%s", traceback.format_exc())
         return
 
-    queued = [p for p in pages if p["id"].replace("-", "") not in _failed_ids]
-    log.info("Tracks queued: %d (of %d returned)", len(queued), len(pages))
+    queued = [r for r in rows if (r.get("notion_page_id") or "").replace("-", "") not in _failed_ids]
+    log.info("Tracks queued: %d (of %d returned)", len(queued), len(rows))
 
-    for page in queued:
+    for row in queued:
         try:
-            track = extract_track_fields(page)
+            track = extract_track_fields(row)
             process_track(track)
         except Exception:
-            page_id = page["id"].replace("-", "")
-            name = (
-                "".join(
-                    t.get("plain_text", "")
-                    for t in page.get("properties", {})
-                    .get("track", {})
-                    .get("title", [])
-                ) or page_id
-            )
+            page_id = row.get("notion_page_id") or ""
+            title = row.get("title") or page_id
             tb = traceback.format_exc()
-            log.error("Error processing '%s':\n%s", name, tb)
             short_msg = tb.strip().splitlines()[-1][:200]
-            post_notion_comment(
-                page_id,
-                f"enrich_tracks error [{date.today()}]: {short_msg}",
-            )
-            _failed_ids.add(page_id)
+            # 126.1 D-01: a per-track failure is a log line, never a Notion comment.
+            log.error("Error processing '%s' (%s): %s", title, page_id, short_msg)
+            log.debug("Traceback for %s:\n%s", page_id, tb)
+            _failed_ids.add(page_id.replace("-", ""))
             continue
 
     # Rename-only pass: catch enriched tracks whose Dropbox file wasn't renamed yet
     try:
-        rename_pages = query_rename_candidates()
+        rename_rows = query_rename_candidates()
     except Exception:
         log.warning("Rename-candidate query failed:\n%s", traceback.format_exc())
-        rename_pages = []
+        rename_rows = []
 
     # Filter to genuine mismatches FIRST, then cap — capping the scan instead is
     # what deadlocked this pass (see query_rename_candidates).
     mismatched = []
-    for page in rename_pages:
-        if page["id"].replace("-", "") in _failed_ids:
+    for row in rename_rows:
+        if (row.get("notion_page_id") or "").replace("-", "") in _failed_ids:
             continue
         try:
-            track = extract_track_fields(page)
+            track = extract_track_fields(row)
             original_filename = extract_dropbox_filename(track["master"])
             proposed = build_proposed_filename(
                 track["isrc"], track["track"], track["version"], original_filename
             )
             if original_filename.lower() == proposed.lower():
                 continue
-            mismatched.append((page, track, original_filename, proposed))
+            mismatched.append((row, track, original_filename, proposed))
         except Exception:
-            log.error("Rename-only scan error for %s:\n%s", page["id"], traceback.format_exc())
+            log.error("Rename-only scan error for %s:\n%s", row.get("notion_page_id"), traceback.format_exc())
 
     batch = mismatched[:RENAME_PASS_LIMIT]
     if mismatched:
         log.info("Rename-only: %d of %d scanned tracks need renaming; doing %d this cycle",
-                 len(mismatched), len(rename_pages), len(batch))
+                 len(mismatched), len(rename_rows), len(batch))
         if len(mismatched) > len(batch):
             log.info("Rename-only: %d deferred to later cycles", len(mismatched) - len(batch))
 
-    for page, track, original_filename, proposed in batch:
+    for row, track, original_filename, proposed in batch:
         try:
             log.info("Rename-only: %s -> %s", original_filename, proposed)
             if not DRY_RUN:
@@ -1250,45 +1036,39 @@ def poll_cycle() -> None:
             else:
                 log.info("[DRY RUN] Would rename: %s -> %s", original_filename, proposed)
         except Exception:
-            log.error("Rename-only error for %s:\n%s", page["id"], traceback.format_exc())
+            log.error("Rename-only error for %s:\n%s", row.get("notion_page_id"), traceback.format_exc())
 
-    # Spotify pass disabled — audio features endpoint (BPM/key) is 403 for client
-    # credentials apps. Popularity tracking handled by tnh-spotify-tracker service.
-    log.debug("Spotify enrichment pass skipped — audio features unavailable")
+    # No Spotify pass: the audio-features endpoint (BPM/key) is 403 for client-
+    # credentials apps, so that code was removed in 126.1; key comes from
+    # estimate_key (key pass below). Popularity lives in the portal's
+    # spotify_track_signals.
 
     # No-ISRC pass: enrich BPM/duration for tracks with a master link but no ISRC yet
     try:
-        no_isrc_pages = query_no_isrc_candidates()
+        no_isrc_rows = query_no_isrc_candidates()
     except Exception:
         log.warning("No-ISRC query failed:\n%s", traceback.format_exc())
-        no_isrc_pages = []
+        no_isrc_rows = []
 
-    if no_isrc_pages:
-        log.info("No-ISRC tracks to enrich: %d", len(no_isrc_pages))
+    if no_isrc_rows:
+        log.info("No-ISRC tracks to enrich: %d", len(no_isrc_rows))
 
-    for page in no_isrc_pages:
-        if page["id"].replace("-", "") in _failed_ids:
+    # The query only returns rows the portal still lacks bpm/duration for, and
+    # the master already IS tracks.master_url -- nothing to write back for it.
+    for row in no_isrc_rows:
+        page_id = (row.get("notion_page_id") or "").replace("-", "")
+        if page_id in _failed_ids:
             continue
         local_path = None
         try:
-            track = extract_track_fields(page)
+            track = extract_track_fields(row)
             name = track["track"] or track["page_id"]
-            need_audio, need_master = no_isrc_work_needed(supabase_track_state(track["page_id"]))
-            if not need_audio and not need_master:
-                continue
             log.info("── (no ISRC) %s", name)
-            # The master link needs no ISRC and no audio work -- withholding it
-            # until one is minted kept finished, approved masters out of the
-            # portal (and out of DJ promo) for no reason.
-            if need_master:
-                write_master_url(track["page_id"], track["master"])
-            if need_audio:
-                local_path = download_dropbox_file(track["master"])
-                bpm, duration = analyse_audio(local_path)
-                write_bpm_duration(track["page_id"], bpm, duration)
-                log.info("Result — BPM=%d, duration=%s", bpm, duration)
+            local_path = download_dropbox_file(track["master"])
+            bpm, duration = analyse_audio(local_path)
+            write_bpm_duration(track["page_id"], bpm, duration)
+            log.info("Result — BPM=%d, duration=%s", bpm, duration)
         except Exception:
-            page_id = page["id"].replace("-", "")
             log.error("No-ISRC error for %s:\n%s", page_id, traceback.format_exc())
             _failed_ids.add(page_id)
         finally:
@@ -1319,7 +1099,7 @@ def poll_cycle() -> None:
             _failed_waveform_isrcs.add(isrc)
 
     # Key-detection pass: fill tracks.key for tracks with a master but no key yet.
-    # Writes to NOTION (sync carries it); NOT ISRC-gated so pre-release tracks count.
+    # Writes tracks.key in Supabase; NOT ISRC-gated so pre-release tracks count.
     # Bounded by KEY_PASS_LIMIT; _key_done_ids avoids re-decoding during the sync lag.
     try:
         key_rows = query_key_candidates()

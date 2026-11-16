@@ -464,24 +464,18 @@ def test_rename_still_moves_when_name_genuinely_differs(monkeypatch):
 
 # --- query_rename_candidates pagination + rename batching (deadlock fix) ---
 
-def test_query_rename_candidates_paginates_all_pages(monkeypatch):
-    """Must return the FULL enriched set — capping the scan is what deadlocked it."""
+def test_query_rename_candidates_keeps_every_enriched_row(monkeypatch):
+    """Must return the FULL enriched set -- capping the scan is what deadlocked it.
+    (Pagination of the underlying read is pinned in test_queue_supabase.py.)"""
     import enrich_tracks as et
-    pages = [{"id": f"p{i}"} for i in range(250)]
-    calls = []
-
-    def fake_post(url, payload):
-        calls.append(payload.get("start_cursor"))
-        i = len(calls) - 1
-        chunk = pages[i * 100:(i + 1) * 100]
-        more = (i + 1) * 100 < len(pages)
-        return {"results": chunk, "has_more": more, "next_cursor": f"c{i}"}
-
-    monkeypatch.setattr(et, "_notion_sleep_post", fake_post)
-
+    done = [{"notion_page_id": f"p{i}", "isrc": "GBX%07d" % i, "master_url": "https://d/x.wav",
+             "bpm": 120, "duration": "3:00"} for i in range(250)]
+    pending = [{"notion_page_id": "q1", "isrc": "GBQ", "master_url": "https://d/y.wav",
+                "bpm": None, "duration": ""}]
+    monkeypatch.setattr(et, "fetch_track_rows", lambda sb=None: done + pending)
     out = et.query_rename_candidates()
     assert len(out) == 250
-    assert calls == [None, "c0", "c1"]
+    assert "q1" not in {r["notion_page_id"] for r in out}
 
 
 def test_rename_pass_caps_renames_not_scan(monkeypatch):
@@ -491,7 +485,7 @@ def test_rename_pass_caps_renames_not_scan(monkeypatch):
     # 120 tracks: 100 already correct, 20 mis-named
     def page(i, correct):
         fn = "GBEWA260%04d_Title.wav" % i if correct else "junk-name-%d.wav" % i
-        return {"id": f"p{i}", "_fn": fn, "_i": i}
+        return {"notion_page_id": f"p{i}", "_fn": fn, "_i": i}
 
     pages = [page(i, True) for i in range(100)] + [page(i, False) for i in range(100, 120)]
 
@@ -504,7 +498,7 @@ def test_rename_pass_caps_renames_not_scan(monkeypatch):
 
     monkeypatch.setattr(et, "extract_track_fields",
                         lambda p: {"master": "https://d/x/" + p["_fn"], "isrc": "GBEWA260%04d" % p["_i"],
-                                   "track": "Title", "version": [], "page_id": p["id"]})
+                                   "track": "Title", "version": [], "page_id": p["notion_page_id"]})
     monkeypatch.setattr(et, "extract_dropbox_filename", lambda url: url.rsplit("/", 1)[-1])
     monkeypatch.setattr(et, "build_proposed_filename",
                         lambda isrc, t, v, fn: f"{isrc}_Title.wav")
@@ -647,42 +641,3 @@ def test_sweep_removes_only_stale_tmp_audio(monkeypatch, tmp_path):
     E.sweep_stale_tmp(max_age_s=60)
     assert not old_f.exists(), "a stale leftover should be swept"
     assert new_f.exists(), "a file still in use must be left alone"
-
-
-# ── no-ISRC pass: the exit condition ────────────────────────────────────────
-# That pass filters on NOTION's bpm/duration, but writes land in SUPABASE, so
-# Notion's stay empty forever and an ISRC-less track matched every cycle --
-# re-downloading and re-analysing a master already done. These pin the
-# condition that stops it, and that a master reaches the portal without an ISRC.
-
-def test_no_isrc_needs_everything_when_portal_row_is_empty():
-    from enrich_tracks import no_isrc_work_needed as nw
-    # the EMPTY case: no row, or the Supabase read failed. Must do the work,
-    # never skip -- skipping on an unknown state loses the master silently.
-    assert nw({}) == (True, True)
-    assert nw(None) == (True, True)
-
-
-def test_no_isrc_writes_master_without_reanalysing_audio():
-    from enrich_tracks import no_isrc_work_needed as nw
-    # the live case this was written for: BPM/duration already analysed by an
-    # earlier cycle, master never written because only the ISRC path wrote it
-    state = {"bpm": 126, "duration": "3:56", "master_url": None}
-    need_audio, need_master = nw(state)
-    assert need_audio is False, "must not re-download a master already analysed"
-    assert need_master is True, "the master link still has to reach the portal"
-
-
-def test_no_isrc_skips_a_track_the_portal_already_has():
-    from enrich_tracks import no_isrc_work_needed as nw
-    state = {"bpm": 126, "duration": "3:56", "master_url": "https://dropbox/x"}
-    assert nw(state) == (False, False)
-
-
-def test_no_isrc_reanalyses_when_only_one_audio_field_landed():
-    from enrich_tracks import no_isrc_work_needed as nw
-    # a half-written row is not done; bpm alone must not pass for analysed
-    assert nw(
-        {"bpm": 126, "duration": None, "master_url": "u"})[0] is True
-    assert nw(
-        {"bpm": None, "duration": "3:56", "master_url": "u"})[0] is True

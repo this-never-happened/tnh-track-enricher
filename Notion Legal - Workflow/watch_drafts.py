@@ -31,10 +31,17 @@ import base64
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
+from track_titles import resolve_track_titles
+
 # ── CONFIG ────────────────────────────────────────────────────────────────────
 
 NOTION_API_KEY = os.environ["NOTION_TOKEN"]
 NOTION_VERSION = "2022-06-28"
+
+# Track titles come from the portal (126.1 D-02). Optional: unset, every title
+# falls back to the Notion page, as before.
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 
 CONTRACT_DRAFTING_DB = "30be7b468ee780e9a4add3ede0f9808d"
 MASTER_CONTRACTS_DB  = "222e7b468ee780369ca6e6a80a04c2d9"
@@ -220,6 +227,18 @@ def resolve_names(ids):
             names.append(name)
         time.sleep(0.35)
     return names
+
+def _notion_track_title(page_id):
+    title = get_page_title(page_id)
+    time.sleep(0.35)  # the old per-Notion-call pacing
+    return title
+
+def resolve_track_names(ids):
+    """Track titles from the portal, Notion per id when it has none; empty
+    names dropped, like resolve_names."""
+    titles = resolve_track_titles(ids, _notion_track_title,
+                                  url=SUPABASE_URL, key=SUPABASE_KEY)
+    return [t for t in titles if t]
 
 def write_doc_url_to_master(master_page_id, doc_url):
     r = requests.patch(
@@ -716,7 +735,7 @@ def process_draft(record, drive_service, docs_service, gmail_service):
         to_email = ", ".join(valid_emails)
 
         # Resolve track name for email subject (slash-separated, single line)
-        track_names   = resolve_names(data["track_ids"])
+        track_names   = resolve_track_names(data["track_ids"])
         artist_names  = resolve_names(data["main_artist_ids"])
         track_display = " / ".join(track_names) if track_names else "[Track TBC]"
         artist_name   = artist_names[0] if artist_names else "[Artist TBC]"
@@ -787,7 +806,7 @@ def process_draft(record, drive_service, docs_service, gmail_service):
     print("  Resolving names...")
     artist_names  = resolve_names(data["main_artist_ids"])
     project_names = resolve_names(data["project_ids"])
-    track_names   = resolve_names(data["track_ids"])
+    track_names   = resolve_track_names(data["track_ids"])
 
     original_artist_name = artist_names[0] if artist_names else "[Artist TBC]"
     project_name         = project_names[0] if project_names else ""

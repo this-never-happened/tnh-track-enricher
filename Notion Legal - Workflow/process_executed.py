@@ -32,10 +32,17 @@ from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 
+from track_titles import resolve_track_titles
+
 # ── CONFIG ────────────────────────────────────────────────────────────────────
 
 NOTION_TOKEN   = os.environ["NOTION_TOKEN"]
 NOTION_VERSION = "2022-06-28"
+
+# Track titles come from the portal (126.1 D-02). Optional: unset, every title
+# falls back to the Notion page, as before.
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 
 CONTRACT_DRAFTING_DB = "30be7b468ee780e9a4add3ede0f9808d"
 MASTER_CONTRACTS_DB  = "222e7b468ee780369ca6e6a80a04c2d9"
@@ -398,27 +405,23 @@ def rename_drive_file(drive_service, file_url, new_name):
 
 # ── TRACK ID RESOLUTION ───────────────────────────────────────────────────────
 
-def get_track_info(track_page_id):
+def _notion_track_title(track_page_id):
     """
-    Fetch track name and TNH-TRACK-### ID from the Tracks (Canonical) DB.
-    Returns (track_name, track_id_str).
+    Notion fallback for a track title (the portal's tracks.title is read first,
+    see track_titles.resolve_track_titles). The Notion TRACK-ID unique_id is no
+    longer read: build_side_name never printed it.
     """
     try:
         page = notion_get_page(track_page_id)
         props = page.get("properties", {})
-        # Title field
-        name = ""
         for prop in props.values():
             if prop.get("type") == "title":
                 items = prop.get("title", [])
-                name = items[0]["plain_text"] if items else ""
-                break
-        # TRACK-ID-### auto_increment_id (property is named "internal track id")
-        track_id_str = get_unique_id_str(props, "track id") or get_unique_id_str(props, "id") or ""
-        return name, track_id_str
+                return items[0]["plain_text"] if items else ""
+        return ""
     except Exception as e:
         print(f"  ⚠ Could not fetch track {track_page_id}: {e}")
-        return "", ""
+        return ""
 
 def get_master_id_str(master_page_id):
     """Fetch TNH-MASTER-### string from a Master Contracts page."""
@@ -688,13 +691,11 @@ def process_record(record, drive_service, processed_ids=None):
 
     agreement_type_lower = data["agreement_type"].lower().strip()
 
-    # Resolve track names and TNH-TRACK IDs
-    track_names = []
-    track_id_strs = []
-    for tid in data["track_ids"]:
-        name, id_str = get_track_info(tid)
-        track_names.append(name or "Unknown Track")
-        track_id_strs.append(id_str or tid[:8])  # fallback to partial page ID
+    # Resolve track names: one portal read, Notion per id when it has none
+    titles = resolve_track_titles(data["track_ids"], _notion_track_title,
+                                  url=SUPABASE_URL, key=SUPABASE_KEY)
+    track_names = [t or "Unknown Track" for t in titles]
+    track_id_strs = [tid[:8] for tid in data["track_ids"]]  # partial page id; unused by build_side_name
 
     # Resolve main artist name
     main_artist_name = ""

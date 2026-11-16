@@ -39,6 +39,21 @@ class _Query:
         self.calls.append(("order", col))
         return self
 
+    def limit(self, n):
+        self.calls.append(("limit", n))
+        self._limit = n
+        return self
+
+    def update(self, data):
+        self.calls.append(("update", data))
+        self._update = data
+        return self
+
+    def eq(self, col, val):
+        self.calls.append(("eq", col, val))
+        self._eq = (col, val)
+        return self
+
     def range(self, a, b):
         self.calls.append(("range", a, b))
         self._range = (a, b)
@@ -46,7 +61,12 @@ class _Query:
 
     def execute(self):
         self.fake.executed.append(self.calls)
+        if getattr(self, "_update", None) is not None:
+            self.fake.writes.append((self._eq, self._update))
+            return _Result([])
         rows = self.fake.rows
+        if getattr(self, "_limit", None) is not None:
+            return _Result(rows[:self._limit])
         if self._range is None:
             # PostgREST's default cap: an unpaged read stops at 1,000 rows.
             return _Result(rows[:1000])
@@ -58,6 +78,7 @@ class FakeSupabase:
     def __init__(self, rows):
         self.rows = rows
         self.executed = []
+        self.writes = []
 
     def table(self, name):
         return _Query(self, name)
@@ -247,3 +268,94 @@ def test_module_has_no_notion_api():
     for gone in ("def write_spotify_fields", "def post_notion_comment",
                  "def query_spotify_candidates", "def process_spotify_track", "TRACKS_DB_ID"):
         assert gone not in src
+
+
+# ── masters stored as a Dropbox PATH, not a link (2026-11-16 prod logs) ─────
+# Onboarding submissions ("onboard-..." ids) carry master_url="/Artists/...".
+# requests.get can't fetch that, so the key pass claimed, failed and released
+# the same rows every 5 minutes. They must be skipped in the queue, unclaimed.
+
+_PATH = "/Artists/Someone/Masters/song.wav"
+
+
+@pytest.mark.parametrize("url,ok", [
+    ("https://www.dropbox.com/s/x/a.wav?dl=0", True),
+    ("HTTP://d/a.wav", True),
+    ("  https://d/a.wav", True),
+    (_PATH, False), ("TNH/x.wav", False), ("", False), ("   ", False), (None, False),
+])
+def test_is_fetchable_master(url, ok):
+    assert et._is_fetchable_master(url) is ok
+
+
+def _key_rows():
+    return [{"notion_page_id": "onboard-%d" % i, "isrc": None, "title": f"P{i}",
+             "master_url": _PATH} for i in range(3)] + \
+           [{"notion_page_id": "u1", "isrc": None, "title": "U1",
+             "master_url": "https://d/u1.wav?dl=0"}]
+
+
+def test_key_pass_skips_path_masters_and_never_claims_them(monkeypatch, caplog):
+    fake = FakeSupabase(_key_rows())
+    monkeypatch.setattr(et, "_get_supabase", lambda: fake)
+    monkeypatch.setattr(et, "DRY_RUN", False)
+    monkeypatch.setattr(et, "_failed_ids", set())
+    monkeypatch.setattr(et, "_key_done_ids", set())
+    monkeypatch.setattr(et, "sweep_stale_tmp", lambda *a, **k: None)
+    for q in ("query_tracks", "query_rename_candidates", "query_no_isrc_candidates",
+              "query_waveform_candidates"):
+        monkeypatch.setattr(et, q, lambda *a, **k: [])
+    downloaded = []
+
+    def fake_download(url):
+        downloaded.append(url)
+        raise RuntimeError("dl")
+
+    monkeypatch.setattr(et, "download_dropbox_file", fake_download)
+
+    with caplog.at_level("INFO"):
+        et.poll_cycle()
+
+    assert downloaded == ["https://d/u1.wav?dl=0"]          # URL row still processed
+    claimed = {eq[1] for eq, _ in fake.writes}
+    assert claimed == {"u1"}                                 # path rows never claimed
+    assert not any(pid.startswith("onboard-") for pid in et._key_done_ids)
+    msgs = [r.getMessage() for r in caplog.records]
+    skip = [m for m in msgs if "skipped: master is a Dropbox path, not a link" in m]
+    assert skip == ["Key-only: 3 tracks skipped: master is a Dropbox path, not a link"]
+    assert not any("Key-only error for onboard-" in m for m in msgs)
+
+
+def test_key_pass_path_rows_cannot_fill_the_cap(monkeypatch):
+    rows = [{"notion_page_id": "onboard-%d" % i, "master_url": _PATH} for i in range(5)] + \
+           [{"notion_page_id": "u%d" % i, "master_url": f"https://d/{i}.wav"} for i in range(5)]
+    monkeypatch.setattr(et, "_get_supabase", lambda: FakeSupabase(rows))
+    monkeypatch.setattr(et, "_key_done_ids", set())
+    out = et.query_key_candidates(limit=5)
+    assert [r["notion_page_id"] for r in out] == [f"u{i}" for i in range(5)]
+
+
+def test_waveform_queue_skips_path_masters(monkeypatch, caplog):
+    rows = [{"isrc": "GBP1", "master_url": _PATH}, {"isrc": "GBU1", "master_url": "https://d/1.wav"}]
+    monkeypatch.setattr(et, "_get_supabase", lambda: FakeSupabase(rows))
+    monkeypatch.setattr(et, "_failed_waveform_isrcs", set())
+    with caplog.at_level("INFO"):
+        out = et.query_waveform_candidates()
+    assert [r["isrc"] for r in out] == ["GBU1"]
+    assert any(r.getMessage() == "Waveform-only: 1 tracks skipped: master is a Dropbox path, not a link"
+               for r in caplog.records)
+
+
+def test_fetch_track_queues_skip_path_masters(monkeypatch, caplog):
+    rows = [_row(1, bpm=None), _row(2, bpm=None, master_url=_PATH),          # main
+            _row(3), _row(4, master_url=_PATH),                                # rename
+            _row(5, isrc="", bpm=None), _row(6, isrc="", bpm=None, master_url=_PATH)]  # no-ISRC
+    monkeypatch.setattr(et, "_get_supabase", lambda: FakeSupabase(rows))
+    monkeypatch.setattr(et, "_failed_ids", set())
+    with caplog.at_level("INFO"):
+        assert [r["title"] for r in et.query_tracks()] == ["T1"]
+        assert [r["title"] for r in et.query_rename_candidates()] == ["T3"]
+        assert [r["title"] for r in et.query_no_isrc_candidates()] == ["T5"]
+    msgs = [r.getMessage() for r in caplog.records]
+    for name in ("Main pass", "Rename-only", "No-ISRC"):
+        assert f"{name}: 1 tracks skipped: master is a Dropbox path, not a link" in msgs

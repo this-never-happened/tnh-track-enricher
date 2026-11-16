@@ -493,6 +493,26 @@ def _blank(v) -> bool:
     return v is None or (isinstance(v, str) and not v.strip())
 
 
+def _is_fetchable_master(url) -> bool:
+    """True only for an http(s) link -- the one shape download_dropbox_file and
+    the Dropbox share-link APIs can use. Onboarding submissions store master_url
+    as a Dropbox PATH ("/Artists/..."), which requests.get can't fetch: the key
+    pass used to claim, fail and release those rows every cycle forever."""
+    return isinstance(url, str) and url.strip().lower().startswith(("http://", "https://"))
+
+
+def _drop_unfetchable(rows: list[dict], pass_name: str) -> list[dict]:
+    """Every queue that downloads a master goes through here BEFORE its cap, so a
+    path-shaped (or empty) master_url is never attempted, never claimed, and
+    can't hold a slot. Logs one count per pass per cycle."""
+    keep = [r for r in rows if _is_fetchable_master(r.get("master_url"))]
+    skipped = len(rows) - len(keep)
+    if skipped:
+        log.info("%s: %d tracks skipped: master is a Dropbox path, not a link",
+                 pass_name, skipped)
+    return keep
+
+
 def is_live(row: dict) -> bool:
     """The population the Notion queue had: not retired (active false) and not
     an onboarding draft / submission (the portal's _is_live_record rule)."""
@@ -562,7 +582,8 @@ def query_rename_candidates() -> list[dict]:
     the RENAMES per cycle (RENAME_PASS_LIMIT), so the work stays bounded -- it's
     the candidate scan that must be complete (hence fetch_track_rows paginates).
     """
-    return [r for r in fetch_track_rows() if is_rename_candidate(r)]
+    return _drop_unfetchable([r for r in fetch_track_rows() if is_rename_candidate(r)],
+                             "Rename-only")
 
 
 def query_no_isrc_candidates() -> list[dict]:
@@ -572,12 +593,13 @@ def query_no_isrc_candidates() -> list[dict]:
     slot every cycle."""
     rows = [r for r in fetch_track_rows() if is_no_isrc_candidate(r)
             and (r.get("notion_page_id") or "").replace("-", "") not in _failed_ids]
-    return rows[:NO_ISRC_PASS_LIMIT]
+    return _drop_unfetchable(rows, "No-ISRC")[:NO_ISRC_PASS_LIMIT]
 
 
 def query_tracks() -> list[dict]:
     """Tracks needing enrichment: ISRC + master, missing bpm or duration."""
-    return [r for r in fetch_track_rows() if needs_enrichment(r)]
+    return _drop_unfetchable([r for r in fetch_track_rows() if needs_enrichment(r)],
+                             "Main pass")
 
 
 def extract_track_fields(row: dict) -> dict:
@@ -717,7 +739,7 @@ def query_waveform_candidates(limit: int = WAVEFORM_PASS_LIMIT) -> list[dict]:
         .data
     ) or []
     fresh = [r for r in rows if r.get("isrc") not in _failed_waveform_isrcs]
-    return fresh[:limit]
+    return _drop_unfetchable(fresh, "Waveform-only")[:limit]
 
 
 def process_waveform_only(row: dict) -> None:
@@ -785,7 +807,7 @@ def query_key_candidates(limit: int = KEY_PASS_LIMIT) -> list[dict]:
         .data
     ) or []
     fresh = [r for r in rows if r.get("notion_page_id") not in _key_done_ids]
-    return fresh[:limit]
+    return _drop_unfetchable(fresh, "Key-only")[:limit]
 
 
 def load_key_excerpt(path: str):

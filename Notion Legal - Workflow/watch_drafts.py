@@ -63,7 +63,7 @@ def party_name(data):
     letter is addressed to the artist's legal name from the artist record;
     the hand-typed row title can be wrong (draft 432: "Wesley Quinoez")."""
     if (data.get("agreement_type") or "").lower().strip() in MASHUP_TYPES:
-        return data.get("royaltor_legal_name") or data["royaltor_raw"]
+        return (data.get("royaltor_legal_name") or data["royaltor_raw"]).strip()
     return data["royaltor_raw"]
 
 
@@ -754,7 +754,7 @@ def build_mashup_replacements(data, agreement_date, track_title, original_agreem
         return "[TBC]" if v is None else pct_to_words(v)
     # The artist record's legal name beats the hand-typed row title
     # (draft 432's title reads "Wesley Quinoez"; the artist record is right).
-    legal_name = data.get("royaltor_legal_name") or data["royaltor_raw"] or "[Artist legal name TBC]"
+    legal_name = (data.get("royaltor_legal_name") or data["royaltor_raw"] or "").strip() or "[Artist legal name TBC]"
     return {
         "{{LETTER_DATE}}":             agreement_date,
         "{{ARTIST_LEGAL_NAME}}":       legal_name,

@@ -87,6 +87,7 @@ for node in tree.body:
         exec(compile(ast.Module([node], []), "<src>", "exec"), ns)
 row432 = {"agreement_type": "mash up", "royaltor_raw": "Wesley Quinoez", "royaltor_legal_name": "Wesley Quinonez"}
 check("mash-up party = artist-record name", ns["party_name"](row432), "Wesley Quinonez")
+check("trailing space trimmed", ns["party_name"]({**row432, "royaltor_legal_name": "Jack Casey "}), "Jack Casey")
 check("other types keep the row title", ns["party_name"]({**row432, "agreement_type": "remix agreement"}), "Wesley Quinoez")
 check("filename uses party_name", "f\"{party_name(data)} - {track_list_filename}_\"" in SRC, True)
 check("review email uses party_name", "contributor_name = party_name(data)," in SRC, True)

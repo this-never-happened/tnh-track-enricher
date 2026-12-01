@@ -578,7 +578,7 @@ def create_side_agreement(data, track_names, track_id_strs, master_id_str, drive
     royaltor = data["royaltor"]
     name_type = agreement_type
     if (agreement_type or "").lower().strip() in MASHUP_TYPES:
-        royaltor  = data.get("royaltor_legal_name") or royaltor
+        royaltor  = (data.get("royaltor_legal_name") or royaltor).strip()
         name_type = MASHUP_LABEL
 
     # Build properties

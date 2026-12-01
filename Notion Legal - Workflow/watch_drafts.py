@@ -11,6 +11,7 @@ Agreement types supported:
   collaborator                 → collaborator template
   contributor / contributor agreement → contributor template
   remix                        → remix template
+  mash up                      → mash-up side letter (adds the track to the royaltor's OWN master contract)
 
 Filename format:
   TNH-MASTER-{n}_{Royaltor} - {Track Title}_{TNHPROJECT-n}_{TNH-DRAFT-n}
@@ -49,6 +50,12 @@ SIDE_AGREEMENTS_DB   = "222e7b468ee7801398aed4f33fd5c78e"
 
 DRIVE_FOLDER_ID = "1fttq2IqaH9reROr0LrowWlPa0PiSEvhz"
 
+# Mash-up = a side letter adding the mash-up as a new recording on the
+# royaltor's OWN master contract (the linked "master contract"), at a share of
+# that deal's Master Artist Royalty + Composition Royalty. Pete 2026-12-01.
+MASHUP_TEMPLATE_ID = "1tRSkDUPgHr4aldT_Ahsz2rRM_CF8cHUxKNg334nWy_I"
+MASHUP_TYPES = {"mash up", "mash up agreement", "mashup"}
+
 TEMPLATE_MAP = {
     "licence":               "1uAm9O_0YS5gD9h4PZWXr_xk1GdcBiZWA4ude0bTEBrM",
     "license agreement":     "1uAm9O_0YS5gD9h4PZWXr_xk1GdcBiZWA4ude0bTEBrM",
@@ -59,6 +66,9 @@ TEMPLATE_MAP = {
     "contributor agreement": "1rIngj2SA5hUGzv7DpkanBnLY6ww4QERjr5oJ9vBUkPM",
     "remix":                 "1ymZ0nYztOaQ1lZxTeDuPQN2o6okaMDD4Q_ksNnsVjIc",
     "remix agreement":       "1ymZ0nYztOaQ1lZxTeDuPQN2o6okaMDD4Q_ksNnsVjIc",
+    "mash up":               MASHUP_TEMPLATE_ID,
+    "mash up agreement":     MASHUP_TEMPLATE_ID,
+    "mashup":                MASHUP_TEMPLATE_ID,
 }
 
 SCOPES = [
@@ -489,6 +499,7 @@ def extract_draft_data(record):
         "advance":             number_val("advance/fee") or 0,
         "currency":            (props.get("currency", {}).get("multi_select") or [{}])[0].get("name", "USD"),
         "contracting_address": rollup_text(props, "contracting address "),
+        "royaltor_legal_name": rollup_text(props, "royaltor name(s)"),
         "project_id":          project_id,
         "draft_agreement_url": draft_agreement_url,
         "status":              (props.get("status", {}).get("status") or {}).get("name", "").lower(),
@@ -698,6 +709,52 @@ def build_remix_replacements(data, agreement_date, track_list_doc, original_arti
         "{{fee_digits}}":      fee_digits,
     }
 
+def get_master_effective_date(master_page_id):
+    """The linked master contract's 'effective date' as '19 April 2023', or ''."""
+    r = requests.get(f"https://api.notion.com/v1/pages/{master_page_id}", headers=notion_headers())
+    if r.status_code != 200:
+        return ""
+    d = (r.json().get("properties", {}).get("effective date", {}).get("date") or {}).get("start")
+    return format_long_date(d)
+
+def format_long_date(iso):
+    if not iso:
+        return ""
+    try:
+        return datetime.strptime(iso[:10], "%Y-%m-%d").strftime("%-d %B %Y")
+    except ValueError:
+        return ""
+
+def mashup_address(raw):
+    """The template already prints "<name> c/o <address>", so drop a leading
+    "<name> c/o " the artist record carries ("Le Youth c/o Valkyrie Music
+    Group LLC, ...") and fold line breaks into one line."""
+    addr = re.sub(r"\s+", " ", raw or "").strip()
+    m = re.match(r"^[^,]*?\bc/o\s+(.*)$", addr, re.I)
+    return m.group(1).strip() if m else addr
+
+def build_mashup_replacements(data, agreement_date, track_title, original_agreement_date):
+    def fmt(v):
+        if v is None: return "[TBC]"
+        return str(int(v)) if v == int(v) else str(v)
+    def words(v):
+        return "[TBC]" if v is None else pct_to_words(v)
+    # The artist record's legal name beats the hand-typed row title
+    # (draft 432's title reads "Wesley Quinoez"; the artist record is right).
+    legal_name = data.get("royaltor_legal_name") or data["royaltor_raw"] or "[Artist legal name TBC]"
+    return {
+        "{{LETTER_DATE}}":             agreement_date,
+        "{{ARTIST_LEGAL_NAME}}":       legal_name,
+        "{{ARTIST_LEGAL_NAME_CAPS}}":  legal_name.upper(),
+        "{{ARTIST_ADDRESS}}":          mashup_address(data["contracting_address"]) or "[Address TBC]",
+        "{{ORIGINAL_AGREEMENT_DATE}}": original_agreement_date or "[Original agreement date TBC]",
+        "{{TRACK_TITLE}}":             track_title,
+        "{{MASTER_ROYALTY_PCT}}":      fmt(data["master_split"]),
+        "{{MASTER_ROYALTY_PCT_WORDS}}": words(data["master_split"]),
+        "{{COMP_ROYALTY_PCT}}":        fmt(data["publishing_split"]),
+        "{{COMP_ROYALTY_PCT_WORDS}}":  words(data["publishing_split"]),
+    }
+
 # ── MAIN PROCESSOR ────────────────────────────────────────────────────────────
 
 def process_draft(record, drive_service, docs_service, gmail_service):
@@ -849,6 +906,12 @@ def process_draft(record, drive_service, docs_service, gmail_service):
         )
     elif agreement_type in ("remix", "remix agreement"):
         replacements = build_remix_replacements(data, agreement_date, track_list_doc, original_artist_name)
+    elif agreement_type in MASHUP_TYPES:
+        original_agreement_date = get_master_effective_date(master_page_id)
+        if not original_agreement_date:
+            print(f"  ⚠ {contract_id_str} has no effective date — letter will print a TBC marker")
+        track_title = " / ".join(track_names) if track_names else "[Track TBC]"
+        replacements = build_mashup_replacements(data, agreement_date, track_title, original_agreement_date)
     else:
         print(f"  ✗ Unhandled agreement type '{data['agreement_type']}' — skipping")
         return

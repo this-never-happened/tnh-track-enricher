@@ -55,6 +55,17 @@ DRIVE_FOLDER_ID = "1fttq2IqaH9reROr0LrowWlPa0PiSEvhz"
 # that deal's Master Artist Royalty + Composition Royalty. Pete 2026-12-01.
 MASHUP_TEMPLATE_ID = "1tRSkDUPgHr4aldT_Ahsz2rRM_CF8cHUxKNg334nWy_I"
 MASHUP_TYPES = {"mash up", "mash up agreement", "mashup"}
+MASHUP_LABEL = "Mash Up Side Letter"
+
+
+def party_name(data):
+    """The name the agreement, its filename and its email use. A mash-up
+    letter is addressed to the artist's legal name from the artist record;
+    the hand-typed row title can be wrong (draft 432: "Wesley Quinoez")."""
+    if (data.get("agreement_type") or "").lower().strip() in MASHUP_TYPES:
+        return data.get("royaltor_legal_name") or data["royaltor_raw"]
+    return data["royaltor_raw"]
+
 
 TEMPLATE_MAP = {
     "licence":               "1uAm9O_0YS5gD9h4PZWXr_xk1GdcBiZWA4ude0bTEBrM",
@@ -406,7 +417,9 @@ def send_contract_email(gmail_service, to_email, contributor_name, artist_name, 
     # Human label for the agreement type, e.g. "remix agreement" -> "Remix Agreement",
     # "collaborator" -> "Collaborator Agreement". Falls back to a generic "Agreement".
     type_label = agreement_type.strip().title() if agreement_type else ""
-    if type_label and not type_label.lower().endswith("agreement"):
+    if agreement_type and agreement_type.lower().strip() in MASHUP_TYPES:
+        type_label = MASHUP_LABEL
+    elif type_label and not type_label.lower().endswith("agreement"):
         type_label = f"{type_label} Agreement"
     body_label = type_label or "Agreement"
 
@@ -802,7 +815,7 @@ def process_draft(record, drive_service, docs_service, gmail_service):
             send_contract_email(
                 gmail_service,
                 to_email         = to_email,
-                contributor_name = data["royaltor_raw"],
+                contributor_name = party_name(data),
                 artist_name      = artist_name,
                 track_name       = track_display,
                 agreement_id     = data["draft_id"],
@@ -879,7 +892,7 @@ def process_draft(record, drive_service, docs_service, gmail_service):
 
     filename = (
         f"{contract_id_str}_"
-        f"{data['royaltor_raw']} - {track_list_filename}_"
+        f"{party_name(data)} - {track_list_filename}_"
         f"{project_id_str}_"
         f"{data['draft_id']}"
     )

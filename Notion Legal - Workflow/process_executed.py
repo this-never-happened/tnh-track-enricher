@@ -17,6 +17,7 @@ After creating the downstream record:
 Naming conventions:
   Master:  TNH-MASTER-{id} - {main_artist} - {Agreement Type} - {track1} / {track2} - TNHPROJECT-{n}
   Side:    TNH-SIDE-{id} - {royaltor} - {tracks} - {Agreement Type} - TNH-MASTER-{master_id} - TNHPROJECT-{n}
+  Mash-up: TNH-SIDE-{id} - {legal name} - {track} - Mash Up Side Letter - TNH-MASTER-{own deal} - TNHPROJECT-{n}
   Variation: TNH-VARI-{n} - {main_artist} - Variation Letter - {tracks} - TNH-MASTER-{head} - TNHPROJECT-{n}
 """
 
@@ -61,6 +62,12 @@ MASTER_TYPES = {"licence", "exclusive license"}
 
 # Agreement types that go to Master Contracts as an amendment of the linked head (TNH-VARI-n)
 VARIATION_TYPES = {"variation letter"}
+
+# Mash-up side letters (Pete 2026-12-01): filed as a side agreement under the
+# royaltor's OWN master contract, named "... - Mash Up Side Letter - TNH-MASTER-n",
+# and addressed by the artist record's legal name, not the hand-typed row title.
+MASHUP_TYPES = {"mash up", "mash up agreement", "mashup"}
+MASHUP_LABEL = "Mash Up Side Letter"
 
 # ── GOOGLE AUTH ───────────────────────────────────────────────────────────────
 
@@ -337,6 +344,7 @@ def extract_record_data(record):
         "page_id":            record["id"],
         "draft_id":           draft_id,
         "royaltor":           get_prop_text(props, "royaltor"),
+        "royaltor_legal_name": get_prop_rollup_text(props, "royaltor name(s)"),
         "agreement_type":     get_prop_select(props, "agreement type"),
         "executed_url":       get_prop_url(props, "executed agreement"),
         "master_split":       master_split,        # already multiplied × 100
@@ -568,6 +576,10 @@ def create_side_agreement(data, track_names, track_id_strs, master_id_str, drive
 
     agreement_type = data["agreement_type"]
     royaltor = data["royaltor"]
+    name_type = agreement_type
+    if (agreement_type or "").lower().strip() in MASHUP_TYPES:
+        royaltor  = data.get("royaltor_legal_name") or royaltor
+        name_type = MASHUP_LABEL
 
     # Build properties
     properties = {
@@ -624,7 +636,7 @@ def create_side_agreement(data, track_names, track_id_strs, master_id_str, drive
     if side_id_num:
         final_name = build_side_name(
             side_id_num, royaltor, track_names, track_id_strs,
-            agreement_type, master_id_str, data.get("project_id_strs")
+            name_type, master_id_str, data.get("project_id_strs")
         )
         # BEST EFFORT — see the note in create_master_contract. A row titled
         # "PENDING" in the Side Agreements DB (there is one, created

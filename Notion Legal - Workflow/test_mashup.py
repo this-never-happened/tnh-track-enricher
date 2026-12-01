@@ -79,5 +79,46 @@ check("date from Notion", ns["format_long_date"]("2023-04-19"), "19 April 2023")
 check("datetime from Notion", ns["format_long_date"]("2025-11-24T21:20:00.000Z"), "24 November 2025")
 check("bad date", ns["format_long_date"]("nonsense"), "")
 
+# ---- naming: drafting worker (filename + review email) ----
+for node in tree.body:
+    if isinstance(node, ast.FunctionDef) and node.name == "party_name":
+        exec(compile(ast.Module([node], []), "<src>", "exec"), ns)
+    if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "MASHUP_LABEL" for t in node.targets):
+        exec(compile(ast.Module([node], []), "<src>", "exec"), ns)
+row432 = {"agreement_type": "mash up", "royaltor_raw": "Wesley Quinoez", "royaltor_legal_name": "Wesley Quinonez"}
+check("mash-up party = artist-record name", ns["party_name"](row432), "Wesley Quinonez")
+check("other types keep the row title", ns["party_name"]({**row432, "agreement_type": "remix agreement"}), "Wesley Quinoez")
+check("filename uses party_name", "f\"{party_name(data)} - {track_list_filename}_\"" in SRC, True)
+check("review email uses party_name", "contributor_name = party_name(data)," in SRC, True)
+check("email labels it a side letter", "type_label = MASHUP_LABEL" in SRC and ns["MASHUP_LABEL"] == "Mash Up Side Letter", True)
+
+# ---- naming: executed-agreement worker, run for real with fake Notion/Drive ----
+PSRC = io.open("process_executed.py", encoding="utf-8").read()
+ptree = ast.parse(PSRC)
+pns = {"re": re}
+for node in ptree.body:
+    if isinstance(node, ast.FunctionDef) and node.name in {"title_case_type", "project_suffix", "build_side_name", "create_side_agreement"}:
+        exec(compile(ast.Module([node], []), "<src>", "exec"), pns)
+    if isinstance(node, ast.Assign) and any(getattr(t, "id", None) in {"MASHUP_TYPES", "MASHUP_LABEL", "SIDE_AGREEMENTS_DB"} for t in node.targets):
+        exec(compile(ast.Module([node], []), "<src>", "exec"), pns)
+written = {}
+pns["notion_create_page"] = lambda db, props: (written.update(create=props) or
+    {"id": "p1", "url": "u", "properties": {"side agreement id": {"unique_id": {"number": 612}}}})
+pns["notion_update_page"] = lambda pid, props: written.update(title=props["agreement"]["title"][0]["text"]["content"])
+pns["rename_drive_file"] = lambda svc, url, name: written.update(file=name)
+pns["print"] = lambda *a, **k: None
+data = {"agreement_type": "mash up", "royaltor": "Wesley Quinoez", "royaltor_legal_name": "Wesley Quinonez",
+        "artist_ids": [], "track_ids": [], "project_ids": [], "executed_url": "x",
+        "raw_master_split": 0.1875, "raw_publishing_split": 0.1667, "master_split": 18.75, "publishing_split": 16.67,
+        "master_contract_ids": ["m5"], "draft_id": "TNH-DRAFT-432", "project_id_strs": ["TNHPROJECT-401"]}
+_, _, name = pns["create_side_agreement"](data, ["Stay, I Will Leave A Light On"], [], "TNH-MASTER-5", None)
+want = "TNH-SIDE-612 - Wesley Quinonez - Stay, I Will Leave A Light On - Mash Up Side Letter - TNH-MASTER-5 - TNHPROJECT-401"
+check("signed record title", written.get("title"), want)
+check("signed Drive file renamed the same", written.get("file"), want)
+check("filed under the artist's own deal", written["create"]["master agreement"], {"relation": [{"id": "m5"}]})
+check("draft id carried for traceability", written["create"]["draft id"]["rich_text"][0]["text"]["content"], "TNH-DRAFT-432")
+_, _, name = pns["create_side_agreement"]({**data, "agreement_type": "remix agreement"}, ["T"], [], "TNH-MASTER-5", None)
+check("non-mash-up naming unchanged", written.get("title"), "TNH-SIDE-612 - Wesley Quinoez - T - Remix Agreement - TNH-MASTER-5 - TNHPROJECT-401")
+
 print(f"\n{'ALL PASS' if not fails else f'{len(fails)} FAILED'}")
 sys.exit(1 if fails else 0)
